@@ -5,10 +5,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from common.conf_manager import cfg, setup_logging
+from common.conf_manager import cfg
 import logging
 
-setup_logging()
 logger = logging.getLogger(__name__)
 
 ACTIVITY_PATH = '/tmp/activity.lock'
@@ -46,4 +45,3 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
-
