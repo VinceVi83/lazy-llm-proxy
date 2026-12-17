@@ -53,6 +53,13 @@ if [[ -e "$HOOK_DEST" ]]; then
     echo "removed: $HOOK_DEST"
 fi
 
+# Restart helper installed by install.sh.
+RESTART_DEST="/usr/local/bin/lazy-llm-proxy-restart"
+if [[ -e "$RESTART_DEST" ]]; then
+    rm -f "$RESTART_DEST"
+    echo "removed: $RESTART_DEST"
+fi
+
 systemctl daemon-reload
 systemctl reset-failed "${REMOVED[@]}" >/dev/null 2>&1 || true
 

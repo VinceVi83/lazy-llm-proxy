@@ -14,6 +14,8 @@
 # and installed as a system-sleep hook that re-arms Wake-on-LAN across
 # suspend/resume cycles; install.sh also applies `ethtool -s $IFACE wol g`
 # immediately and verifies the NIC reports `Wake-on: g`.
+# linux/restart.sh is installed as /usr/local/bin/lazy-llm-proxy-restart: a
+# single command that restarts every project unit present on the machine.
 #
 # Overrides (environment variables):
 #   PYTHON_PATH  python running the services (default: python_path from the
@@ -176,6 +178,16 @@ if [[ ! -x "$SCRIPT_DIR/wol-detect.sh" ]]; then
     echo "warning:   $SCRIPT_DIR/wol-detect.sh is not executable (chmod +x it)" >&2
 fi
 
+# Restart helper: one command to restart every installed project unit. No
+# placeholder rendering needed — the script detects the units itself via
+# systemctl list-unit-files. Installed system-wide so it runs from anywhere.
+if [[ -f "$SCRIPT_DIR/restart.sh" ]]; then
+    install -m 0755 "$SCRIPT_DIR/restart.sh" /usr/local/bin/lazy-llm-proxy-restart
+    echo "installed: /usr/local/bin/lazy-llm-proxy-restart"
+else
+    echo "warning:   $SCRIPT_DIR/restart.sh not found — one-shot restart helper not installed." >&2
+fi
+
 systemctl daemon-reload
 for name in "${RENDERED[@]}"; do
     if ! systemctl enable --now "$name" 2>&1; then
@@ -259,3 +271,4 @@ else
 fi
 
 echo "done — check with: systemctl status <unit> or journalctl -u <unit>"
+echo "      restart everything with: lazy-llm-proxy-restart [--reload]"
