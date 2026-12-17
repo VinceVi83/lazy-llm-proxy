@@ -172,7 +172,7 @@ The gateways refresh `/tmp/activity.lock` on each request (except `/health`). `/
 | End-to-end self-test | `python tests/selftest.py` | running whisper proxy, `ffmpeg`, `common/sample.wav` |
 | Latency benchmark | `python tests/perf_bench.py` | running LLM proxy + engines; whisper proxy optional (transcription skipped when its port is closed) |
 
-`tests/conftest.py` adds a colored progress bar (`FAKELLM_BAR=0/1`) and a per-test recap. The self-test prints one line per check and exits 0 only if all 8 pass. The master runner runs each part as an isolated subprocess under one fractional progress bar and exits 0 only if every part passes.
+`tests/conftest.py` adds a colored progress bar (`PROGRESS_BAR=0/1`) and a per-test recap. The self-test prints one line per check and exits 0 only if all 8 pass. The master runner runs each part as an isolated subprocess under one fractional progress bar and exits 0 only if every part passes.
 
 ## Troubleshooting
 

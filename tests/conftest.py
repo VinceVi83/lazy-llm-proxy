@@ -1,8 +1,8 @@
-"""Pytest wiring for the lazy-llm-proxy suite: colored progress bar (FAKELLM_BAR), per-test recap, short tracebacks, and rpi-mode deselection."""
+"""Pytest wiring for the lazy-llm-proxy suite: colored progress bar (PROGRESS_BAR), per-test recap, short tracebacks, and rpi-mode deselection."""
 
 from common.testlib.pytest_helpers import conftest_hooks
 
-_hooks = conftest_hooks(bar_env="FAKELLM_BAR")
+_hooks = conftest_hooks(bar_env="PROGRESS_BAR")
 globals().update(_hooks)
 
 # rpi mode: 127.0.0.1:<llm_gateway.port> is served by rpi-proxy.py (pure forwarder +

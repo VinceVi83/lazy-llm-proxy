@@ -251,7 +251,7 @@ def main():
             Check("live streaming", lambda: check_live_streaming(long_wav)),
         ]
         total = len(checks)
-        _BAR = ProgressBar(total, options=BAR_OPTIONS, env="FAKELLM_BAR")
+        _BAR = ProgressBar(total, options=BAR_OPTIONS, env="PROGRESS_BAR")
         _BAR.start()
         if CFG_RPI_MODE:
             _BAR.say(f"[rpi mode] STT checks target {CFG_STT_HOST}:{CFG_STT_PORT} (AI PC)")
