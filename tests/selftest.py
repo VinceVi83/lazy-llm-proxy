@@ -22,8 +22,26 @@ from common.testlib.progress_bar import ProgressBar
 
 # Whisper proxy port comes from cfg (deployment-dependent).
 CFG_STT_PORT = int(cfg.common.llm_gateway.stt_port)
-CFG_BASE_URL = f"http://127.0.0.1:{CFG_STT_PORT}"
-CFG_WS_URL = f"ws://127.0.0.1:{CFG_STT_PORT}/v1/realtime"
+
+
+def _rpi_mode() -> bool:
+    # /proxy-health exists only in rpi-proxy.py (Pi side); llm_proxy answers 404.
+    # Keep in sync with tests/conftest.py (same probe, same mode notion).
+    import httpx
+
+    try:
+        response = httpx.get(f"http://127.0.0.1:{int(cfg.common.llm_gateway.port)}/proxy-health", timeout=5)
+        return response.status_code == 200 and "audio_mode" in response.json()
+    except (httpx.HTTPError, OSError, ValueError):
+        return False
+
+
+# rpi mode: no whisper proxy runs on the Pi — the STT service lives on the AI PC,
+# which is what every Pi-side client (llm_client) reaches directly anyway.
+CFG_RPI_MODE = _rpi_mode()
+CFG_STT_HOST = cfg.common.llm_gateway.server_ip if CFG_RPI_MODE else "127.0.0.1"
+CFG_BASE_URL = f"http://{CFG_STT_HOST}:{CFG_STT_PORT}"
+CFG_WS_URL = f"ws://{CFG_STT_HOST}:{CFG_STT_PORT}/v1/realtime"
 CFG_SAMPLE_PATH = Path(_ROOT) / "common" / "sample.wav"
 CFG_PAUSE_SECONDS = 1.5
 CFG_REPEATS = 6
@@ -235,6 +253,8 @@ def main():
         total = len(checks)
         _BAR = ProgressBar(total, options=BAR_OPTIONS, env="FAKELLM_BAR")
         _BAR.start()
+        if CFG_RPI_MODE:
+            _BAR.say(f"[rpi mode] STT checks target {CFG_STT_HOST}:{CFG_STT_PORT} (AI PC)")
         for i, check in enumerate(checks):
             _BAR.begin(i, check.name)
             check.run()
