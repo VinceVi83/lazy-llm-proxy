@@ -20,24 +20,14 @@ if _ROOT not in sys.path:
 from common.conf_manager import cfg
 from common.testlib.progress_bar import ProgressBar
 
-# Whisper proxy port comes from cfg (deployment-dependent).
 CFG_STT_PORT = int(cfg.common.llm_gateway.stt_port)
 
 
 def _rpi_mode() -> bool:
-    # /proxy-health exists only in rpi-proxy.py (Pi side); llm_proxy answers 404.
-    # Keep in sync with tests/conftest.py (same probe, same mode notion).
-    import httpx
-
-    try:
-        response = httpx.get(f"http://127.0.0.1:{int(cfg.common.llm_gateway.port)}/proxy-health", timeout=5)
-        return response.status_code == 200 and "audio_mode" in response.json()
-    except (httpx.HTTPError, OSError, ValueError):
-        return False
+    mode = str(getattr(cfg.common.llm_gateway, "mode", "") or "").strip().lower()
+    return mode == "rpi"
 
 
-# rpi mode: no whisper proxy runs on the Pi — the STT service lives on the AI PC,
-# which is what every Pi-side client (llm_client) reaches directly anyway.
 CFG_RPI_MODE = _rpi_mode()
 CFG_STT_HOST = cfg.common.llm_gateway.server_ip if CFG_RPI_MODE else "127.0.0.1"
 CFG_BASE_URL = f"http://{CFG_STT_HOST}:{CFG_STT_PORT}"

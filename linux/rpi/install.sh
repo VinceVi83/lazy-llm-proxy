@@ -18,7 +18,9 @@
 #   PYTHON_PATH  python running rpi-proxy.py (default: python_path from the
 #                shared config below, then .venv/bin/python when present in
 #                the project, else python3)
-#   COMMON_CONFIG  shared config file read for python_path and llm_gateway.*
+#   COMMON_CONFIG  shared config file read for python_path and llm_gateway.*,
+#                and stamped with llm_gateway.mode: rpi (Pi side —
+#                linux/install.sh stamps pc on the AI PC)
 #                (default: ~/Documents/alisu_config/config.yaml — same file
 #                ConfManager loads as cfg.common in common/conf_manager.py)
 #   FIREWALL_PORTS  TCP port opened in an active ufw/firewalld (default:
@@ -105,6 +107,47 @@ if [[ -r "$COMMON_CONFIG" ]]; then
     done
 else
     echo "warning:   $COMMON_CONFIG not readable — run 'python rpi-proxy.py' once to create it, then set the AI PC identity (INSTALL.md §8)." >&2
+fi
+
+# Stamp the deployment mode so the machine role is explicit in the shared
+# config (llm_gateway.mode). Surgical line edit — only that key is touched,
+# the file keeps its ownership, and this never aborts the install. The key is
+# deliberately absent from the config templates: conf_manager merges template
+# keys into every runtime config, which would force one role on every machine.
+DEPLOY_MODE="rpi"
+if [[ -r "$COMMON_CONFIG" ]]; then
+    if ! grep -q '^llm_gateway:' "$COMMON_CONFIG"; then
+        echo "warning:   no llm_gateway section in $COMMON_CONFIG — llm_gateway.mode=$DEPLOY_MODE not stamped." >&2
+    else
+        MODE_TMP="${COMMON_CONFIG}.mode.tmp"
+        STAMPED=0
+        if awk '/^llm_gateway:/{f=1;next} f&&/^[^[:space:]#]/{f=0} f&&$1=="mode:"{found=1} END{exit !found}' "$COMMON_CONFIG"; then
+            if awk -v mode="$DEPLOY_MODE" '
+                /^llm_gateway:/ {f=1; print; next}
+                f && /^[^[:space:]#]/ {f=0}
+                f && $1=="mode:" && !done {sub(/^[[:space:]]*mode:.*$/, "  mode: " mode); done=1; print; next}
+                {print}
+            ' "$COMMON_CONFIG" > "$MODE_TMP"; then
+                STAMPED=1
+            fi
+        elif awk -v mode="$DEPLOY_MODE" '
+            /^llm_gateway:/ {print; print "  mode: " mode; next}
+            {print}
+        ' "$COMMON_CONFIG" > "$MODE_TMP"; then
+            STAMPED=1
+        fi
+        # Writing back can fail on hardened setups (fs.protected_regular
+        # denies writing another user's file inside a sticky dir such as
+        # /tmp) — degrade to a warning, never abort the install.
+        if (( STAMPED )) && [[ -s "$MODE_TMP" ]] && cat "$MODE_TMP" > "$COMMON_CONFIG" 2>/dev/null; then
+            echo "mode:     llm_gateway.mode=$DEPLOY_MODE stamped in $COMMON_CONFIG"
+        else
+            echo "warning:   could not stamp llm_gateway.mode in $COMMON_CONFIG." >&2
+        fi
+        rm -f "$MODE_TMP" 2>/dev/null || true
+    fi
+else
+    echo "warning:   $COMMON_CONFIG not readable — llm_gateway.mode=$DEPLOY_MODE not stamped." >&2
 fi
 
 # Rendered unit copies are staged in a temporary directory under /tmp first —

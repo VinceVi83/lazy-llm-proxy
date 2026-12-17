@@ -48,7 +48,7 @@ Listen ports come from the shared config (`llm_gateway.port` for the LLM proxy, 
 ├── router_filter.py      # client auth, per-client filters, request log
 ├── example_filter.py     # public example of a client filter
 ├── activity.py           # /wol-ack endpoint + inactivity monitor (suspend)
-├── rpi-proxy.py          # Raspberry Pi side: WOL wakeup + forward to the AI PC
+├── rpi-proxy.py          # Raspberry Pi side: WOL wakeup + forward to the AI PC (merged /v1/models, audio to STT port)
 ├── config_example.yaml   # template for the common/ configuration manager
 ├── router.yaml           # deployment config: trusted IPs, clients, keys (git-ignored)
 ├── filters/              # per-client filter files, generated at startup (git-ignored)

@@ -44,6 +44,7 @@ On first run the configuration manager creates the runtime YAML under `~/Documen
 | `llm_gateway.port`, `llm_gateway.stt_port` | listen ports of `llm_proxy.py` (LLM) and `whisper_proxy.py` (STT) |
 | `llm_gateway.server_ip`, `server_port`, `server_mac`, `wakeup_port` | WOL + forwarding targets for `rpi-proxy.py` and `common/llm_client.py`; `server_ip` also selects the Wake-on-LAN NIC in `linux/install.sh` |
 | `llm_gateway.activity_port` | port of the activity API (`activity.py --serve`, default 58002): target of `Utils.shutdown_pc()` (`/wol-ack` → suspend on inactivity) and of the `rpi-proxy.py` post-wake ack |
+| `llm_gateway.mode` | deployment role of this machine: `pc` (AI PC side) or `rpi` (Pi side) — single source of truth for mode detection, stamped by the respective install script (`linux/install.sh` / `linux/rpi/install.sh`) and read by `rpi-proxy.py` and the test suite (absent = unset, treated as normal/pc mode). Not in the templates on purpose — conf_manager would merge it into every machine's config. |
 
 The gateways read everything from the YAML (ports, whisper mode/language/gpu index); no service reads environment variables.
 
@@ -90,6 +91,8 @@ Use `common/llm_client.py` (`LLMGatewayClient`): it wakes the machine via WOL wh
 ## 8. Raspberry Pi proxy (optional)
 
 `rpi-proxy.py` forwards requests to the AI PC and wakes it via WOL. The Pi deployment is deliberately separate from the AI PC one: the Pi **sends** the magic packets (outbound UDP broadcast to `255.255.255.255:9`) and never receives them, so `linux/rpi/` carries its own `install.sh`/`uninstall.sh` and its own `rpi-proxy.service` — no WoL reception, no sleep hook, and `linux/install.sh` (which globs `linux/*.service` only, no recursion) never picks the Pi unit up; the reverse holds too.
+
+On the Pi port, `GET /v1/models` returns the AI PC gateway model list merged with the whisper entries (fetched from `llm_gateway.stt_port`; the LLM-only list when STT is unreachable). `/v1/audio/*` and the `/v1/realtime` WebSocket are routed to the STT port, everything else to the LLM gateway (`llm_gateway.server_port`). `linux/rpi/install.sh` stamps `llm_gateway.mode: rpi` in the shared config (and `linux/install.sh` stamps `pc` on the AI PC side), so the machine role is explicit in the YAML; `rpi-proxy.py` and the test suite read it.
 
 1. Copy the repository to the Pi (submodule included) and `pip install -r requirements.txt`.
 2. First run creates the runtime YAML under `~/Documents/` on the Pi (its own config, independent from the AI PC).

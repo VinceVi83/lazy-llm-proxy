@@ -12,6 +12,7 @@ import websockets
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import Response, JSONResponse, StreamingResponse
 
+import openai_audio
 from common.conf_manager import cfg
 
 logger = logging.getLogger(__name__)
@@ -120,21 +121,29 @@ def not_ready_response():
 @asynccontextmanager
 async def lifespan(app):
     global whisper_engine
+    mode = getattr(cfg.common.llm_gateway, "mode", None)
+    logger.info("Deployment mode from config: %s", mode or "unset")
+    if mode == "pc":
+        logger.warning("llm_gateway.mode is 'pc' but this is the Pi-side proxy — "
+                       "re-run linux/rpi/install.sh to stamp 'rpi'")
     if AUDIO_MODE == "local":
         from whisper_engine import WhisperEngine
-        import openai_audio
         whisper_engine = await asyncio.to_thread(WhisperEngine, cfg.whisper.mode, cfg.whisper.lang)
         openai_audio.set_engine_getter(lambda: whisper_engine)
-        app.include_router(openai_audio.router)
         logger.info("Audio mode=local: embedded Whisper active")
     app.state.http = httpx.AsyncClient(
         base_url=f"http://{cfg.common.llm_gateway.server_ip}:{cfg.common.llm_gateway.server_port}",
         timeout=httpx.Timeout(120.0, connect=5.0),
     )
+    app.state.http_stt = httpx.AsyncClient(
+        base_url=f"http://{cfg.common.llm_gateway.server_ip}:{cfg.common.llm_gateway.stt_port}",
+        timeout=httpx.Timeout(10.0, connect=5.0),
+    )
     try:
         yield
     finally:
         await app.state.http.aclose()
+        await app.state.http_stt.aclose()
         if whisper_engine is not None:
             whisper_engine.unload()
 
@@ -144,7 +153,50 @@ app = FastAPI(title="AI Proxy", lifespan=lifespan)
 
 @app.get("/proxy-health")
 def proxy_health():
-    return {"status": "ok", "audio_mode": AUDIO_MODE}
+    return {"status": "ok", "audio_mode": AUDIO_MODE,
+            "mode": getattr(cfg.common.llm_gateway, "mode", None)}
+
+
+async def _whisper_models(client: httpx.AsyncClient):
+    """Whisper entries from the STT side; empty list when it cannot be reached."""
+    try:
+        resp = await client.get("/v1/models")
+        resp.raise_for_status()
+        return resp.json().get("data", [])
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("Whisper models unreachable, listing LLM models only: %s", e)
+        return []
+
+
+@app.get("/v1/models")
+async def merged_models(request: Request):
+    """Gateway LLM models merged with the whisper entries, deduplicated by id."""
+    if not await wake.ensure_up():
+        return not_ready_response()
+    client: httpx.AsyncClient = request.app.state.http
+    try:
+        resp = await client.get("/v1/models")
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("Models forward failed: %s", e)
+        return not_ready_response()
+    if AUDIO_MODE == "local":
+        whisper_data = openai_audio.list_models()["data"]
+    else:
+        whisper_data = await _whisper_models(request.app.state.http_stt)
+    seen = set()
+    merged = []
+    for model in data + whisper_data:
+        if model.get("id") in seen:
+            continue
+        seen.add(model.get("id"))
+        merged.append(model)
+    return JSONResponse({"object": "list", "data": merged})
+
+
+if AUDIO_MODE == "local":
+    app.include_router(openai_audio.router)
 
 
 async def _relay_ws(client_ws: WebSocket, backend_ws, pending):
@@ -183,7 +235,7 @@ async def _relay_ws(client_ws: WebSocket, backend_ws, pending):
 if AUDIO_MODE != "local":
     @app.websocket("/v1/realtime")
     async def realtime_proxy(ws: WebSocket):
-        backend_url = f"ws://{cfg.common.llm_gateway.server_ip}:{cfg.common.llm_gateway.server_port}/v1/realtime"
+        backend_url = f"ws://{cfg.common.llm_gateway.server_ip}:{cfg.common.llm_gateway.stt_port}/v1/realtime"
         query = ws.url.query
         if query:
             backend_url += f"?{query}"
@@ -232,7 +284,7 @@ async def forward(path: str, request: Request):
     url = "/" + path
     headers = {k: v for k, v in request.headers.items() if k.lower() not in CFG_HOP_BY_HOP}
     body = await request.body()
-    client: httpx.AsyncClient = request.app.state.http
+    client: httpx.AsyncClient = request.app.state.http_stt if is_audio_path(url) else request.app.state.http
     req = client.build_request(request.method, url, params=request.query_params,
                                headers=headers, content=body)
     try:
