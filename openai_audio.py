@@ -110,7 +110,15 @@ async def create_transcription(
 
 
 class RealtimeSession:
-    """Buffers PCM16 audio, detects phrase-ending silence (RMS-based), transcribes and emits events."""
+    """Buffers PCM16 audio and transcribes phrases.
+
+    By default a phrase is finalized by the client's explicit ``input_audio_buffer.commit``
+    (client-side endpointing): the commit is transcribed and answered with the full
+    ``committed`` -> ``delta`` -> ``completed`` sequence. Setting ``turn_detection`` in the
+    session to a server-VAD object (or ``true``) enables RMS-based auto-finalization
+    (~0.3 s of speech, RMS >= 30, followed by ~0.7 s of silence); ``turn_detection: null``
+    keeps the commit-driven default.
+    """
 
     def __init__(self, engine):
         self.engine = engine
@@ -120,6 +128,8 @@ class RealtimeSession:
         self.speech_samples = 0
         self.silence_samples = 0
         self.item_index = 0
+        self.server_vad = False
+        self.session_echo = {}
 
     def _write_wav(self, audio):
         temporary = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
@@ -132,13 +142,29 @@ class RealtimeSession:
             output.writeframes(audio)
         return path
 
-    def _finish_phrase(self):
-        logger.info("finish speech=%s buffer=%s", self.speech_samples, len(self.buffer))
-        if not self.buffer or not self.speech_samples:
-            self.buffer.clear()
-            self.speech_samples = 0
-            self.silence_samples = 0
+    def _reset_buffer(self):
+        self.buffer.clear()
+        self.speech_samples = 0
+        self.silence_samples = 0
+
+    @staticmethod
+    def _server_vad_enabled(turn_detection):
+        """OpenAI semantics: null disables server VAD; a server_vad object (or true) enables it."""
+        if turn_detection is None:
+            return False
+        if isinstance(turn_detection, dict):
+            return str(turn_detection.get("type", "server_vad")).lower() not in {"none", "disabled"}
+        return bool(turn_detection)
+
+    def _finish_phrase(self, force=False):
+        logger.info("finish speech=%s buffer=%s force=%s", self.speech_samples, len(self.buffer), force)
+        if not self.buffer:
+            self._reset_buffer()
             return []
+        if not force and not self.speech_samples:
+            self._reset_buffer()
+            return [{"type": "input_audio_buffer.committed"}]
+        speech_samples = self.speech_samples
         audio = bytes(self.buffer)
         path = self._write_wav(audio)
         try:
@@ -147,13 +173,10 @@ class RealtimeSession:
             if os.path.exists(path):
                 os.unlink(path)
         transcript = "".join(item.get("text", "") for item in segments).strip()
-        print(transcript)
-        self.buffer.clear()
-        self.speech_samples = 0
-        self.silence_samples = 0
-        logger.info("phrase speech=%s transcript=%r", self.speech_samples, transcript)
+        self._reset_buffer()
+        logger.info("phrase speech=%s transcript=%r", speech_samples, transcript)
         if not transcript:
-            return []
+            return [{"type": "input_audio_buffer.committed"}] if force else []
         item_id = f"item_{uuid.uuid4().hex}"
         self.item_index += 1
         return [
@@ -166,20 +189,29 @@ class RealtimeSession:
         event_type = event.get("type")
         if event_type == "session.update":
             session = event.get("session", {})
+            logger.info("session payload=%s", session)
             self.language = session.get("language", self.language)
             self.prompt = session.get("prompt", self.prompt)
-            return [{"type": "session.updated", "session": {"language": self.language, "prompt": self.prompt}}]
+            if "turn_detection" in session:
+                self.server_vad = self._server_vad_enabled(session.get("turn_detection"))
+                logger.info("server_vad=%s", self.server_vad)
+            self.session_echo = {**session, "language": self.language, "prompt": self.prompt}
+            return [{"type": "session.updated", "session": self.session_echo}]
         if event_type == "transcription_session.update":
+            logger.info("transcription_session payload=%s", {k: v for k, v in event.items() if k != "type"})
             self.language = event.get("language", self.language)
             self.prompt = event.get("prompt", self.prompt)
+            if "turn_detection" in event:
+                self.server_vad = self._server_vad_enabled(event.get("turn_detection"))
+                logger.info("server_vad=%s", self.server_vad)
             return [{"type": "transcription_session.updated", "session": {"language": self.language, "prompt": self.prompt}}]
         if event_type == "input_audio_buffer.clear":
-            self.buffer.clear()
-            self.speech_samples = 0
-            self.silence_samples = 0
+            self._reset_buffer()
             return [{"type": "input_audio_buffer.cleared"}]
         if event_type == "input_audio_buffer.commit":
-            return self._finish_phrase()
+            if not self.buffer:
+                return [{"type": "error", "error": {"message": "Buffer is empty."}}]
+            return self._finish_phrase(force=True)
         if event_type == "input_audio_buffer.append":
             try:
                 audio = base64.b64decode(event.get("audio", ""), validate=True)
@@ -196,7 +228,7 @@ class RealtimeSession:
                 self.silence_samples = 0
             elif self.speech_samples:
                 self.silence_samples += chunk_samples
-            if self.speech_samples >= 7200 and self.silence_samples >= 16800:
+            if self.server_vad and self.speech_samples >= 7200 and self.silence_samples >= 16800:
                 return self._finish_phrase()
             return []
         return [{"type": "error", "error": {"message": f"Unknown event type: {event_type}"}}]

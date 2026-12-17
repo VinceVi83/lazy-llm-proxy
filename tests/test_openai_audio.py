@@ -27,6 +27,15 @@ class FakeEngine:
         return ([{"id": 0, "start": 0.1, "end": 1.2, "text": " hello "}], {"language": language or "fr", "duration": 1.2})
 
 
+class EmptyEngine:
+    def __init__(self):
+        self.calls = []
+
+    def transcribe_segments(self, audio, language=None, prompt=None, temperature=0.0):
+        self.calls.append(audio)
+        return ([], {"language": language or "fr", "duration": None})
+
+
 def client_for(engine):
     app = FastAPI()
     app.include_router(router)
@@ -107,6 +116,8 @@ def pcm(value, sample_count):
 def test_realtime_silence_cut_transcript_and_event_sequence():
     engine = FakeEngine()
     session = RealtimeSession(engine)
+    updated = session.handle_event({"type": "session.update", "session": {"turn_detection": {"type": "server_vad"}}})
+    assert updated[0]["session"]["turn_detection"] == {"type": "server_vad"}
     assert session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 8000)).decode()}) == []
     results = session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 17000)).decode()})
     assert [item["type"] for item in results] == ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
@@ -114,19 +125,59 @@ def test_realtime_silence_cut_transcript_and_event_sequence():
     assert engine.calls[0][0].endswith(".wav")
 
 
-def test_realtime_pure_silence_ignored_and_clear_update_unknown_empty_commit():
+def test_realtime_commit_driven_default_no_auto_finish():
     engine = FakeEngine()
     session = RealtimeSession(engine)
-    session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 24000)).decode()})
-    assert session.handle_event({"type": "input_audio_buffer.commit"}) == []
+    assert session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 8000)).decode()}) == []
+    assert session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 17000)).decode()}) == []
     assert not engine.calls
-    updated = session.handle_event({"type": "transcription_session.update", "language": "ja", "prompt": "names"})
-    assert updated[0]["type"] == "transcription_session.updated"
+    results = session.handle_event({"type": "input_audio_buffer.commit"})
+    assert [item["type"] for item in results] == ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
+    assert results[-1]["transcript"] == "hello"
+    assert len(engine.calls) == 1
+
+
+def test_realtime_turn_detection_null_keeps_commit_driven():
+    engine = FakeEngine()
+    session = RealtimeSession(engine)
+    session.handle_event({"type": "session.update", "session": {"turn_detection": None}})
+    session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 8000)).decode()})
+    assert session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 17000)).decode()}) == []
+    assert not engine.calls
+    assert session.handle_event({"type": "input_audio_buffer.commit"})[0]["type"] == "input_audio_buffer.committed"
+
+
+def test_realtime_silence_commit_transcribed_acked_and_empty_commit_errors():
+    engine = EmptyEngine()
+    session = RealtimeSession(engine)
+    session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 24000)).decode()})
+    assert session.handle_event({"type": "input_audio_buffer.commit"}) == [{"type": "input_audio_buffer.committed"}]
+    assert len(engine.calls) == 1
+    assert session.handle_event({"type": "input_audio_buffer.commit"})[0]["type"] == "error"
     session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1000, 8000)).decode()})
     cleared = session.handle_event({"type": "input_audio_buffer.clear"})
     assert cleared == [{"type": "input_audio_buffer.cleared"}]
-    assert session.handle_event({"type": "input_audio_buffer.commit"}) == []
+    assert session.handle_event({"type": "input_audio_buffer.commit"})[0]["type"] == "error"
     assert session.handle_event({"type": "not.real"})[0]["type"] == "error"
+
+
+def test_realtime_redundant_commit_after_vad_yields_full_cycle():
+    engine = FakeEngine()
+    session = RealtimeSession(engine)
+    session.handle_event({"type": "session.update", "session": {"turn_detection": {"type": "server_vad"}}})
+    session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 8000)).decode()})
+    auto = session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 17000)).decode()})
+    assert [item["type"] for item in auto] == ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
+    session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 2000)).decode()})
+    ack = session.handle_event({"type": "input_audio_buffer.commit"})
+    assert [item["type"] for item in ack] == ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
+    assert len(engine.calls) == 2
+
+
+def test_realtime_transcription_session_update():
+    session = RealtimeSession(FakeEngine())
+    updated = session.handle_event({"type": "transcription_session.update", "language": "ja", "prompt": "names"})
+    assert updated == [{"type": "transcription_session.updated", "session": {"language": "ja", "prompt": "names"}}]
 
 
 def test_realtime_engine_missing():
@@ -143,7 +194,7 @@ def test_realtime_websocket_update_and_silence_sequence():
     with client_for(engine) as client:
         with client.websocket_connect("/v1/realtime") as websocket:
             assert websocket.receive_json()["type"] == "transcription_session.created"
-            websocket.send_json({"type": "transcription_session.update", "language": "ja", "prompt": "guide"})
+            websocket.send_json({"type": "transcription_session.update", "language": "ja", "prompt": "guide", "turn_detection": {"type": "server_vad"}})
             assert websocket.receive_json()["type"] == "transcription_session.updated"
             websocket.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1000, 8000)).decode()})
             websocket.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 17000)).decode()})

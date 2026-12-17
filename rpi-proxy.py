@@ -244,6 +244,12 @@ if AUDIO_MODE != "local":
 
         if AUDIO_MODE == "reject":
             if not await wake.ensure_up():
+                # Accept first: closing before accept makes uvicorn answer the
+                # handshake with a bare HTTP 403 the device reads as AUTH_INVALID.
+                await ws.accept()
+                await ws.send_json({"type": "error",
+                                    "error": {"message": f"PC AI need to boot, wait {RETRY_AFTER}s to retry",
+                                              "type": "pc_waking_up"}})
                 await ws.close(code=1013)
                 return
             await ws.accept()

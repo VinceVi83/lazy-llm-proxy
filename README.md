@@ -87,7 +87,7 @@ Each engine owns a FIFO queue and a configurable number of workers; a streamed r
 | `POST` | `/v1/audio/transcriptions` | Transcribes audio; formats: `json`, `text`, `verbose_json`, `srt`, `vtt`. |
 | `WS` | `/v1/realtime` | Real-time transcription; mono signed PCM16 at 24 kHz, base64. |
 
-Real-time detection: a phrase is transcribed after ~0.3 s of speech (RMS ≥ 30) followed by ~0.7 s of silence; `input_audio_buffer.commit` also submits explicitly. The `model` field is ignored and bearer tokens are not checked on this proxy.
+Real-time transcription: by default a phrase is finalized by the client's explicit `input_audio_buffer.commit` (client-side endpointing); the commit is transcribed and answered with the full `input_audio_buffer.committed` → `conversation.item.input_audio_transcription.delta` → `...completed` sequence. `session.turn_detection` accepts a server-VAD object (or `true`) to enable RMS-based auto-finalization (~0.3 s of speech, RMS ≥ 30, followed by ~0.7 s of silence); `turn_detection: null` keeps the commit-driven default. An empty buffer commit returns an error. The `model` field is ignored and bearer tokens are not checked on this proxy.
 
 ## Install and run
 
