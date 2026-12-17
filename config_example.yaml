@@ -1,0 +1,28 @@
+# Template for ~/Documents/lazy-llm-proxy/config.yaml (merged at startup: missing keys
+# are added, existing values are kept).
+#
+# ONLY cross-script shared variables live here ("super globals"). Everything
+# else is hardcoded in the scripts themselves:
+#   - whisper_proxy.py:  listen port (env PORT), app title
+#   - whisper_engine.py: models, VAD params, initial prompt, CLI defaults
+#   - openai_audio.py:   sample rate, speech thresholds, upload chunk, formats
+#   - llm_proxy.py:      listen port + engines dict (load_engines())
+#   - router_filter.py:  filters/ and requests.log defaults (router.yaml overrides)
+#   - activity.py:       idle/poll timings, suspend delay and log
+#   - rpi-proxy.py:      listen port, AI PC identity (PC_IP/PC_MAC), WOL, checks
+# Environment variables HOST / PORT / WHISPER_MODE / WHISPER_LANG still override
+# the shared values below for the gateway services.
+
+conf:
+  python_path: "<PYTHON_EXECUTABLE_PATH>"
+
+network:
+  host: "0.0.0.0"              # shared bind address (env HOST overrides for the gateways)
+
+logging:
+  level: "INFO"                # INFO or DEBUG
+
+whisper:                       # shared by whisper_proxy.py and rpi-proxy.py
+  mode: CPU                    # env WHISPER_MODE overrides
+  language: fr                 # env WHISPER_LANG overrides
+  gpu_index: 0                 # GPU mode: CUDA device index (0-based; may differ from nvidia-smi indices on multi-GPU boxes)

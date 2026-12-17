@@ -1,52 +1,90 @@
-from pathlib import Path
+#!/usr/bin/env python3
+"""Inactivity monitor: suspends the machine after idle time, exposes /wol-ack to start it."""
 import logging
 import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
 from fastapi import FastAPI
 
 from common.conf_manager import cfg
 
+ACTIVITY_PATH = Path("/tmp/activity.lock")
+API_PORT = int(getattr(cfg.common.llm_gateway, "activity_port", None) or 58002)
+IDLE_THRESHOLD_S = 120
+POLL_INTERVAL_S = 10
+SUSPEND_DELAY_S = 30
+
 logger = logging.getLogger(__name__)
-ACTIVITY_FILE = Path("/tmp/activity.lock")
 
 app = FastAPI()
 
-
-def mark_activity():
-    """
-    Refreshes the activity lock file so auto-suspend knows the machine is in use.
-    """
-    ACTIVITY_FILE.write_text("")
+_monitor_lock = threading.Lock()
+_monitor_started = False
 
 
-@app.get("/health")
-async def health():
-    """
-    Health check that also counts as activity.
+def is_inactive():
+    idle_for = time.time() - ACTIVITY_PATH.stat().st_mtime
+    logger.info(f'last activity at {idle_for}')
+    return idle_for >= IDLE_THRESHOLD_S
 
-    Returns:
-        dict: {"status": "ok"}
-    """
-    mark_activity()
-    return {"status": "ok"}
+
+def arm_suspend():
+    subprocess.Popen(
+        ['bash', '-c', f'sleep {SUSPEND_DELAY_S} && sudo systemctl suspend'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    logger.info(f'suspend armed for {SUSPEND_DELAY_S} seconds from now')
+
+
+def monitor_inactivity():
+    ACTIVITY_PATH.touch()
+    logger.info('monitoring for inactivity')
+    while True:
+        if not ACTIVITY_PATH.exists():
+            logger.info(f'{ACTIVITY_PATH} missing — exiting')
+            return 0
+        if is_inactive():
+            arm_suspend()
+            logger.info('exiting')
+            return 0
+        logger.info('activity detected')
+        time.sleep(POLL_INTERVAL_S)
+
+
+def _monitor_runner():
+    global _monitor_started
+    try:
+        monitor_inactivity()
+    finally:
+        with _monitor_lock:
+            _monitor_started = False
+
+
+def start_monitor():
+    global _monitor_started
+    with _monitor_lock:
+        if _monitor_started:
+            logger.info('inactivity monitor already running')
+            return False
+        _monitor_started = True
+    threading.Thread(target=_monitor_runner, daemon=True, name='inactivity-monitor').start()
+    logger.info('inactivity monitor started')
+    return True
 
 
 @app.post("/wol-ack")
 def wol_ack():
-    """
-    Confirms the machine was woken by WOL, marks activity and launches auto-suspend.
-
-    Returns:
-        dict: {"status": "ok"}
-    """
-    mark_activity()
-    try:
-        script_path = Path(__file__).parent / "auto-suspend.py"
-        subprocess.Popen(
-            [cfg.conf.python_path, str(script_path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        logger.info(f"Launched auto-suspend.py via wol-ack using {cfg.conf.python_path}")
-    except Exception as e:
-        logger.error(f"Failed to launch auto-suspend.py: {e}")
+    start_monitor()
     return {"status": "ok"}
+
+
+if __name__ == '__main__':
+    if '--serve' in sys.argv:
+        import uvicorn
+        uvicorn.run(app, host="0.0.0.0", port=API_PORT)
+    else:
+        raise SystemExit(monitor_inactivity())

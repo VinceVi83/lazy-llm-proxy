@@ -1,95 +1,110 @@
 # Installation
 
-The commands below assume Debian/Ubuntu, an administrator account, and the exact project paths delivered.
+Debian/Ubuntu assumed; see `README.md` for the full documentation.
 
-## Server PC side installation
+## 1. Prerequisites
 
-### 2. Copy scripts and units
-
-```bash
-sudo install -d -m 0755 /opt/wol-system
-sudo install -m 0755 pc-server/wakeup-server.py /opt/wol-system/
-sudo install -m 0755 pc-server/wol-detect.sh /opt/wol-system/
-sudo install -m 0755 pc-server/auto-suspend.py /opt/wol-system/
-sudo install -m 0755 pc-server/llm_gateway.py /opt/wol-system/
-sudo install -m 0644 pc-server/wol.service /etc/systemd/system/
-sudo install -m 0644 pc-server/wakeup-server.service /etc/systemd/system/
-sudo install -m 0644 pc-server/wol-detect.service /etc/systemd/system/
-sudo systemctl daemon-reload
-```
-
-Adjust `eth0` in `/etc/systemd/system/wol.service` if necessary. Check the interface with `ip a` and the MAC address with `ip link show eth0` (or `ifconfig`). The detection service uses exactly `/opt/wol-system/auto-suspend.py`.
-
-### 3. Enable and start
+- Python 3.10+.
+- The git submodule `common/`:
 
 ```bash
-sudo systemctl enable --now wol.service
-sudo systemctl enable --now wakeup-server.service
-sudo systemctl enable wol-detect.service
-sudo systemctl start wol-detect.service
+git clone --recurse-submodules <repo-url>   # or, after a plain clone:
+git submodule update --init
 ```
 
-`wol-detect.service` is oneshot and replays on each startup thanks to its activation. The gateway can be launched manually:
+## 2. Environment and dependencies
 
 ```bash
-sudo /usr/bin/python3 /opt/wol-system/llm_gateway.py
+cd lazy-llm-proxy
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Optionally, create `/etc/systemd/system/llm-gateway.service` with `After=network.target`, `Restart=always`, `ExecStart=/usr/bin/python3 /opt/wol-system/llm_gateway.py`, then:
+`fastmcp` (in requirements.txt) is required by `common/conf_manager.py`. The OpenAI SDK is optional: `pip install openai`.
+
+## 3. Configuration
+
+### Router (`router.yaml`)
+
+Git-ignored; create it per deployment with the client API keys, trusted IPs and logged keys (example in `README.md`, *Client authentication and filtering*). Per-client filter files live in `filters/`, generated from a template at startup if missing.
+
+### Engines
+
+Edit the dict inside `load_engines()` in `llm_proxy.py` (`enabled`, `url`, `api_key`, `workers`, optional `default_model`). The proxy discovers the models of every enabled engine at startup.
+
+### Shared configuration (`common/`)
+
+On first run the configuration manager creates the runtime YAML under `~/Documents/` from `config_example.yaml` and `common/config_example.yaml`, then merges keys missing from the templates at each start (existing values kept). **Only cross-script shared variables live in the YAML:**
+
+| YAML key | Used by |
+|---|---|
+| `python_path` (shared config) | `linux/install.sh` (fills `#PYTHON_PATH#` in the rendered units) |
+| `whisper.mode`, `whisper.language`, `whisper.gpu_index` | `whisper_proxy.py`, `rpi-proxy.py` (`gpu_index` selects the CUDA device in GPU mode) |
+| `llm_gateway.port`, `llm_gateway.stt_port` | listen ports of `llm_proxy.py` (LLM) and `whisper_proxy.py` (STT) |
+| `llm_gateway.server_ip`, `server_port`, `server_mac`, `wakeup_port` | WOL + forwarding targets for `rpi-proxy.py` and `common/llm_client.py`; `server_ip` also selects the Wake-on-LAN NIC in `linux/install.sh` |
+| `llm_gateway.activity_port` | port of the activity API (`activity.py --serve`, default 58002): target of `Utils.shutdown_pc()` (`/wol-ack` → suspend on inactivity) and of the `rpi-proxy.py` post-wake ack |
+
+The gateways read everything from the YAML (ports, whisper mode/language/gpu index); no service reads environment variables.
+
+`linux/install.sh` is the single deployment entry point: it reads the values it needs from the shared config, renders every `linux/*.service` into a temporary directory under `/tmp`, and installs the filled copies into `/etc/systemd/system/`. Repo files keep their `#PROJECT_PATH#`, `#LOG_PATH#`, `#PYTHON_PATH#` and `#USER#` tokens and are never modified in place.
+
+## 4. Run
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now llm-gateway.service
+python whisper_proxy.py  # Whisper proxy (port: llm_gateway.stt_port)
+python llm_proxy.py      # LLM proxy (port: llm_gateway.port)
 ```
 
-### 4. PC side verification
+## 5. systemd deployment (optional)
+
+| Unit | Purpose |
+|---|---|
+| `wol.service` | enables Wake-on-LAN reception (`ethtool -s eth0 wol g`) |
+| `wol-detect.service` | oneshot at startup: launches the `activity.py` monitor when `/tmp/wol` exists |
+| `llm-proxy.service` | runs the LLM proxy (:58000) with `Restart=always` |
+| `whisper-proxy.service` | runs the Whisper proxy (:58001) with `Restart=always` |
 
 ```bash
-sudo ethtool eth0 | grep -i 'Wake-on'
-nc -vz 127.0.0.1 9999                 # or: ncat -vz 127.0.0.1 9999
-printf '{"prompt":"test"}' | curl -sS -X POST http://127.0.0.1:48000/generate -H 'Content-Type: application/json' -d @-
-sudo journalctl -u wakeup-server.service -u wol-detect.service -f
+sudo install -d -m 0755 /opt/lazy-llm-proxy
+sudo cp -r . /opt/lazy-llm-proxy/
+cd /opt/lazy-llm-proxy
+sudo linux/install.sh    # fill placeholders, install units, enable + start
 ```
 
-For a local simulation of the marker: `sudo touch /tmp/wol`, then observe `journalctl -u wol-detect.service`. The monitor launched by this test will effectively suspend the machine after 10 minutes without POST; use a test environment.
+`install.sh` renders every `linux/*.service` (staged in a temporary directory under `/tmp`) into `/etc/systemd/system/` (the `#PLACEHOLDER#` tokens are filled in the copies only; the repo files keep theirs and are never modified — the rendered `wol-detect.service` passes the real paths to `linux/wol-detect.sh` through `Environment=`). Overrides (environment variables): `PYTHON_PATH` (default: `python_path` from the shared config `~/Documents/alisu_config/config.yaml`, then `.venv/bin/python` when present, else `python3`; the config file itself can be redirected with `COMMON_CONFIG`), `LOG_PATH`, `IFACE` (NIC for Wake-on-LAN, default: the NIC carrying `llm_gateway.server_ip` from the shared config, then the NIC of the default route, else `eth0`), `FIREWALL_PORTS` (TCP ports opened in an active ufw/firewalld for the 0.0.0.0 listeners, default: `llm_gateway.port`/`llm_gateway.stt_port` from the shared config plus `58002`; skipped when no firewall is active). `install.sh` warns — without failing — when the resolved `PYTHON_PATH` cannot import the service dependencies or when `IFACE` does not exist. To remove everything: `sudo linux/uninstall.sh` (units and firewall rules are removed, the project tree is left untouched). Any additional `linux/*.service` file is picked up the same way. Alongside the units, `install.sh` activates Wake-on-LAN on the OS: it runs `ethtool -s <iface> wol g` immediately and verifies the NIC reports `Wake-on: g` (warning — with a BIOS/UEFI hint — when ethtool is missing or the setting does not take), and it installs a system-sleep hook at `/etc/systemd/system-sleep/lazy-llm-proxy-wol.sh` (rendered from `linux/wol-sleep.sh`) that re-arms WoL before suspend and after resume so magic-packet wake survives suspend cycles.
 
-## Raspberry Pi client side installation
-
-### 1. Prerequisites
+## 6. Verification
 
 ```bash
-sudo apt update
-sudo apt install -y python3 openssh-client
+curl http://127.0.0.1:58001/health        # {"status":"ok"}
+curl http://127.0.0.1:58000/v1/engines    # active engines
+python common/tests/test_all.py           # full suite (both services running)
+sudo ethtool eth0 | grep -i 'Wake-on'     # expect: Wake-on: g
 ```
 
-No `wakeonlan` library is required: `llm_gateway_checker.py` builds the magic UDP broadcast packet itself. (The external `wakeonlan` lib could be used instead, but this project does not depend on it.) SSH keys must already be installed and authorized on the PC.
+## 7. Client side
 
-### 2. Copy and configure
+Use `common/llm_client.py` (`LLMGatewayClient`): it wakes the machine via WOL when needed, then calls the gateways. See the *Wake-on-LAN client* example in `README.md`.
+
+## 8. Raspberry Pi proxy (optional)
+
+`rpi-proxy.py` forwards requests to the AI PC and wakes it via WOL. The Pi deployment is deliberately separate from the AI PC one: the Pi **sends** the magic packets (outbound UDP broadcast to `255.255.255.255:9`) and never receives them, so `linux/rpi/` carries its own `install.sh`/`uninstall.sh` and its own `rpi-proxy.service` — no WoL reception, no sleep hook, and `linux/install.sh` (which globs `linux/*.service` only, no recursion) never picks the Pi unit up; the reverse holds too.
+
+1. Copy the repository to the Pi (submodule included) and `pip install -r requirements.txt`.
+2. First run creates the runtime YAML under `~/Documents/` on the Pi (its own config, independent from the AI PC).
+3. Set the AI PC identity in the shared `llm_gateway` section: `server_ip`, `server_port`, `server_mac`. The Pi listens on `llm_gateway.port` and broadcasts WOL on UDP port 9.
+4. Run it: `python rpi-proxy.py` — or as a systemd service from the repo copy on the Pi:
 
 ```bash
-sudo install -d -m 0755 /opt/wol-client
-sudo install -m 0755 rpi-client/llm_gateway_checker.py /opt/wol-client/
-sudo install -m 0755 rpi-client/test_wol_flow.py /opt/wol-client/
+sudo linux/rpi/install.sh    # renders rpi-proxy.service, enables + starts it, opens the listen port
+sudo linux/rpi/uninstall.sh  # stops + disables + removes the unit and the firewall rule
 ```
 
-At the top of `llm_gateway_checker.py`, adjust `PC_IP`, `PC_MAC`, `SSH_USER` and `SSH_PORT`; or pass `--ip`, `--mac`, `--ssh-user`, `--ssh-port`. The MAC is retrieved on the PC side with `ip link`; `PC_IP` must be the reachable address of the PC.
-
-### 3. Tests
-
-```bash
-cd /opt/wol-client
-python3 llm_gateway_checker.py --ip 192.168.1.100 --mac AA:BB:CC:DD:EE:FF --ssh-user user 'test prompt'
-python3 test_wol_flow.py --ip 192.168.1.100 --mac AA:BB:CC:DD:EE:FF --prompt 'manual test'
-```
-
-The checker skips WOL and SSH if `9999` responds on the first try. Otherwise it sends the packet, waits a maximum of 60 seconds (polling every 2 seconds), executes `touch /tmp/wol` via SSH, then calls `POST http://PC_IP:48000/generate`.
+`linux/rpi/install.sh` mirrors the AI PC script's conventions: `PYTHON_PATH` override > `python_path` from the shared config > project `.venv` > `python3`; `COMMON_CONFIG` redirect; units staged in `/tmp` then installed (repo files never modified); warn-don't-fail checks for the rpi-proxy dependencies (`fastapi`, `uvicorn`, `httpx`, `websockets`, `yaml`, `requests`, `fastmcp`) and for the `llm_gateway.server_ip`/`server_port`/`server_mac` identity keys. `FIREWALL_PORTS` overrides the TCP port opened in an active ufw/firewalld (default: `llm_gateway.port` from the shared config, else `58000`) — the WOL broadcast is outbound and needs no rule under the default outbound-allow policies.
 
 ## Troubleshooting
 
-- WOL not working: enable WOL in BIOS/UEFI, check correct suspended state, interface and `sudo ethtool eth0` / `sudo ethtool -s eth0 wol g`.
-- Check network, UDP broadcast (port 9), VLAN and Wi-Fi filtering; test from the same network segment.
-- Port 9999 closed: `sudo systemctl status wakeup-server.service`, `journalctl -u wakeup-server.service`, firewall and port conflict.
-- SSH fails: test `ssh -p 22 user@PC_IP`, check the key and `touch /tmp/wol` manually.
-- API fails: start `llm_gateway.py`, check port 48000 and `curl` locally.
-- Suspension not triggered: inspect `journalctl -u wol-detect.service`; `/tmp/wol` must appear within 18 seconds after availability and `/tmp/activity.lock` must not be updated for more than 10 minutes.
-- To prevent suspension during diagnosis, stop the monitor launched: `sudo pkill -f /opt/wol-system/auto-suspend.py`.
+- WOL not working: enable it in BIOS/UEFI, check `ethtool -s eth0 wol g`, UDP broadcast (port 9) and Wi-Fi filtering.
+- 401/403 from the LLM proxy: see `router.yaml`, `filters/<client>_filter.py` and `requests.log`.
+- Suspension not triggered: the monitor needs `/tmp/activity.lock` untouched for 120 s; `sudo pkill -f activity.py` to prevent suspension during diagnosis.

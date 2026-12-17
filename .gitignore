@@ -217,4 +217,8 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 *.yaml
+!config_example.yaml
 .vscode/
+
+# Local client filters (default folder defined in router_filter.py)
+/filters/

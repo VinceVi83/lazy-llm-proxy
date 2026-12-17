@@ -1,292 +1,184 @@
-# Whisper Gateway
+# AI Gateway — LLM Engine Aggregator + Whisper Proxy
 
-A minimal FastAPI service that wraps `faster-whisper` with an OpenAI-compatible audio transcription endpoint and a basic WebSocket transcription protocol. The gateway is Whisper-only: it does not include an LLM, Ollama integration, chat completion endpoints, or model inference beyond speech recognition.
+A self-hosted FastAPI suite exposing two OpenAI-compatible gateways on the same machine:
 
-## What is implemented
+- **LLM proxy** (`llm_proxy.py`, port `58000`): aggregates several inference engines (basalt, ollama, …) behind a single OpenAI-compatible API, with `engine/model` prefix routing, per-engine FIFO queues and streaming.
+- **Whisper proxy** (`whisper_proxy.py`, port `58001`): OpenAI-compatible speech-to-text (`/v1/audio/transcriptions`) and real-time transcription over WebSocket (`/v1/realtime`) with automatic end-of-phrase detection.
 
-- `GET /health` for a lightweight health check.
-- `GET /v1/models`, which lists the single compatibility model name `whisper-1`.
-- `POST /v1/audio/transcriptions`, supporting `json`, `text`, `verbose_json`, `srt`, and `vtt` response formats.
-- `WS /v1/realtime` for mono, signed PCM16 audio at 24 kHz sent as base64. This implementation transcribes a phrase after at least 0.3 seconds of detected speech followed by 0.7 seconds of silence. It does not provide word-by-word streaming; results arrive per phrase. Explicit buffer commit is also supported.
+Designed for a local "device" machine (tested with a Code27 device) woken up by Wake-on-LAN and suspended automatically after inactivity.
 
-The model field is accepted but ignored, and bearer authorization headers are accepted but not checked. The real-time implementation is intentionally simple and one live client at a time is sufficient. Audio file uploads are passed to the installed Whisper model; the service does not validate that an uploaded file's extension matches its media content.
+## Architecture
 
-## Install
+```text
+OpenAI-compatible client / CODE27
+        |
+        | HTTP :58000 (LLM proxy)
+        v
+    llm_proxy.py --> router_filter.py (router.yaml)
+        |            ├─ trusted IP  -> bypass: no key, no filter
+        |            └─ client key  -> filters/<client>_filter.py (rewrite / reject 403) + requests.log
+        |
+        | GET /v1/models at startup --> enabled engines
+        |                              ├─ basalt : http://127.0.0.1:34818
+        |                              └─ ollama : http://127.0.0.1:11434
+        | HTTP, routed calls / FIFO workers
+        +------------------------------------------> selected engine
 
-Use Python 3.10 or newer. From the project directory, create and activate a virtual environment, then install the dependencies:
+Audio client / LLMGatewayClient
+        | HTTP :58001 or WebSocket :58001
+        v
+    whisper_proxy.py --> openai_audio.py --> WhisperEngine (faster-whisper)
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+Optional service: activity.py (/wol-ack + inactivity monitor)
+        └── /tmp/activity.lock (refreshed by the gateways) --> suspend via systemd after inactivity
 ```
 
-For CPU inference, the CPU configuration uses the `medium` model with int8 compute. Set `WHISPER_MODE=GPU` to select `large-v3` on CUDA with float16. GPU execution requires a compatible CUDA/CTranslate2 setup. Model weights are downloaded by `faster-whisper` when needed.
+Listen ports come from the shared config (`llm_gateway.port` for the LLM proxy, `llm_gateway.stt_port` for the Whisper proxy; see `INSTALL.md`); engine URLs are hardcoded defaults — add an entry to the dict in `load_engines()` (`llm_proxy.py`) to enable an engine.
 
-## Run
+## Project layout
 
-Run directly:
-
-```bash
-python llm_gateway.py
+```text
+.
+├── README.md / INSTALL.md
+├── requirements.txt
+├── llm_proxy.py          # LLM engine aggregator (port 58000)
+├── whisper_proxy.py      # Whisper proxy (port 58001)
+├── openai_audio.py       # OpenAI-compatible HTTP/WS audio routes
+├── whisper_engine.py     # faster-whisper engine (CPU/GPU)
+├── router_filter.py      # client auth, per-client filters, request log
+├── example_filter.py     # public example of a client filter
+├── activity.py           # /wol-ack endpoint + inactivity monitor (suspend)
+├── rpi-proxy.py          # Raspberry Pi side: WOL wakeup + forward to the AI PC
+├── config_example.yaml   # template for the common/ configuration manager
+├── router.yaml           # deployment config: trusted IPs, clients, keys (git-ignored)
+├── filters/              # per-client filter files, generated at startup (git-ignored)
+├── common/               # git submodule: LLM clients + shared config manager
+│   ├── conf_manager.py   # YAML config loaded into cfg (~/Documents/<project>/)
+│   ├── llm_client.py     # LLMGatewayClient for both gateways + Wake-on-LAN (cfg-driven)
+│   ├── testlib/          # shared progress bar + pytest helpers
+│   └── tests/            # test_all.py master runner + client suite
+├── linux/                # AI PC side: systemd units, install/uninstall scripts, WOL detection + sleep hook
+│   └── rpi/              # Raspberry Pi side (kept separate): rpi-proxy unit + its own install/uninstall
+└── tests/                # pytest suites + self-test (see the Testing section below)
 ```
 
-Or run with Uvicorn:
+## Endpoints
 
-```bash
-uvicorn llm_gateway:app --host 0.0.0.0 --port 48000
-```
+### LLM proxy (:58000)
 
-Configuration environment variables:
-
-| Variable | Default | Description |
+| Method | Path | Purpose |
 |---|---|---|
-| `WHISPER_MODE` | `CPU` | `CPU` selects medium/int8; `GPU` selects large-v3/float16 CUDA. |
-| `WHISPER_LANG` | `fr` | Default language code supplied to Whisper. |
-| `HOST` | `0.0.0.0` | Host used by `python llm_gateway.py`. |
-| `PORT` | `48000` | Port used by `python llm_gateway.py`. |
+| `GET` | `/v1/models` | Lists all models, prefixed by engine name. |
+| `GET` | `/v1/engines` | Lists active engines. |
+| `GET` | `/v1/engines/{engine}/models` | Lists one engine's models with its default. |
+| `POST` | `/v1/chat/completions` | Routes by `engine/model` prefix. |
+| `POST` | `/v1/responses` | Routes by `engine/model` prefix. |
+| `POST` | `/v1/engines/{engine}/chat/completions` | Sends to a named engine, bare model name. |
+| `POST` | `/v1/engines/{engine}/responses` | Sends to a named engine, bare model name. |
 
-Example:
+Each engine owns a FIFO queue and a configurable number of workers; a streamed request holds its worker until the stream ends. Errors use the OpenAI format: 400 missing `model`, 401 bad client key, 403 filter rejection, 404 unknown engine/model. Model lists refresh only at startup.
 
-```bash
-WHISPER_MODE=CPU WHISPER_LANG=fr PORT=48000 python llm_gateway.py
-```
-
-The engine loads during FastAPI lifespan startup and unloads during shutdown. Importing `llm_gateway` does not import `faster-whisper`; the dependency is loaded lazily when the application starts.
-
-## HTTP endpoints
+### Whisper proxy (:58001)
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Returns `{"status":"ok"}`. |
 | `GET` | `/v1/models` | Lists `whisper-1`. |
-| `POST` | `/v1/audio/transcriptions` | Transcribes multipart-uploaded audio. |
-| `WS` | `/v1/realtime` | Accepts real-time transcription session events and PCM audio. |
+| `POST` | `/v1/audio/transcriptions` | Transcribes audio; formats: `json`, `text`, `verbose_json`, `srt`, `vtt`. |
+| `WS` | `/v1/realtime` | Real-time transcription; mono signed PCM16 at 24 kHz, base64. |
 
-The transcription upload requires `file`. Optional multipart fields are `model`, `language`, `prompt`, `temperature`, and `response_format`. Unsupported response formats return HTTP 400, missing files return HTTP 422, an unavailable engine returns HTTP 503, and engine errors return HTTP 500.
+Real-time detection: a phrase is transcribed after ~0.3 s of speech (RMS ≥ 30) followed by ~0.7 s of silence; `input_audio_buffer.commit` also submits explicitly. The `model` field is ignored and bearer tokens are not checked on this proxy.
 
-### curl examples for each response format
+## Install and run
 
-```bash
-curl -F file=@sample.wav -F model=whisper-1 -F response_format=json http://localhost:48000/v1/audio/transcriptions
-```
+Python 3.10+. From the project root: `python -m venv .venv`, `source .venv/bin/activate`, `pip install -r requirements.txt`, then run `python whisper_proxy.py` (Whisper proxy, :58001) and `python llm_proxy.py` (LLM proxy, :58000). Both read their port from the shared config (`llm_gateway.stt_port` / `llm_gateway.port`); whisper mode, language and GPU index come from `whisper.mode` / `whisper.language` / `whisper.gpu_index` (multi-GPU: a **CUDA** device index — it can differ from the `nvidia-smi` index; verify with a test transcription and `nvidia-smi`). `INSTALL.md` covers the systemd deployment, WOL and the Raspberry Pi proxy.
 
-```bash
-curl -F file=@sample.wav -F response_format=text http://localhost:48000/v1/audio/transcriptions
-```
+## Engines
 
-```bash
-curl -F file=@sample.wav -F response_format=verbose_json http://localhost:48000/v1/audio/transcriptions
-```
-
-```bash
-curl -F file=@sample.wav -F response_format=srt http://localhost:48000/v1/audio/transcriptions
-```
-
-```bash
-curl -F file=@sample.wav -F response_format=vtt http://localhost:48000/v1/audio/transcriptions
-```
-
-Optional fields can be supplied as multipart values:
-
-```bash
-curl -F file=@sample.wav -F language=fr -F 'prompt=Proper names and vocabulary' -F temperature=0.2 http://localhost:48000/v1/audio/transcriptions
-```
-
-### OpenAI Python SDK example
-
-Install the SDK separately with `pip install openai`:
+Edit the dict inside `load_engines()` in `llm_proxy.py` (add or remove entries freely):
 
 ```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:48000/v1", api_key="unused")
-with open("sample.wav", "rb") as audio:
-    result = client.audio.transcriptions.create(model="whisper-1", file=audio, response_format="json")
-print(result.text)
+engines_config = {
+    "basalt": {"enabled": True, "url": "http://127.0.0.1:34818", "api_key": "CHANGE_ME_BASALT_KEY", "workers": 1},
+    "ollama": {"enabled": True, "url": "http://127.0.0.1:11434", "api_key": "", "workers": 1},
+}
 ```
 
-The SDK sends an authorization header, but this service does not verify it.
+`enabled` on/off · `url` OpenAI-compatible address · `api_key` bearer token for upstream calls (empty = none) · `workers` concurrent requests per engine · `default_model` optional default for the `/v1/engines/{engine}/...` routes.
 
-### Simple client wrapper example
+## Client authentication and filtering (`router.yaml`)
 
-```python
-import httpx
+Loaded at startup; a malformed YAML or an invalid filter refuses the startup.
 
-
-def transcribe_file(url, path, language="fr", response_format="json"):
-    with open(path, "rb") as audio:
-        response = httpx.post(
-            f"{url.rstrip('/')}/v1/audio/transcriptions",
-            files={"file": (path, audio)},
-            data={"model": "whisper-1", "language": language, "response_format": response_format},
-            timeout=300,
-        )
-    response.raise_for_status()
-    return response.json() if response_format in {"json", "verbose_json"} else response.text
+```yaml
+request_log: requests.log
+trusted_ips:            # no API key needed, NO filter applied
+  - 192.168.0.0/24
+  - 127.0.0.1/32
+clients:
+  code27:
+    api_key: "sk-code27-CHANGE_ME"
+    filter:             # keys whose values are logged (others listed as hidden)
+      - model
+      - messages
 ```
 
-## Realtime WebSocket protocol
+- JSON calls carry `Authorization: Bearer <api_key>`; missing/invalid → 401. Trusted IPs bypass the key and the filter.
+- `filters_dir` defaults to `filters/` next to the code; override it in `router.yaml` per deployment.
+- One `<client>_filter.py` per client; a missing file gets a generic template at startup (see `example_filter.py`).
+- A filter exposes `handle(endpoint: str, body: dict) -> dict`: return the body (possibly modified) or raise `RejectRequest("reason")` → 403. Loaded once at startup; restart after editing.
+- `requests.log` records date, client, IP, endpoint, body modified, and the `filter` key values only; other keys are listed by name without values.
+- Only JSON calls go through the router; audio/multipart traffic is never filtered.
 
-Connect to `ws://localhost:48000/v1/realtime`. The server first emits `transcription_session.created`. Send JSON client events:
-
-- `{"type":"transcription_session.update","language":"fr","prompt":"Names to recognize"}` updates the transcription language and prompt. The server replies with `transcription_session.updated`.
-- `{"type":"input_audio_buffer.append","audio":"..."}` appends base64-encoded little-endian signed PCM16 mono audio sampled at 24 kHz.
-- `{"type":"input_audio_buffer.commit"}` submits the pending phrase immediately when sufficient speech has been buffered.
-- `{"type":"input_audio_buffer.clear"}` drops the current buffered audio and replies with `input_audio_buffer.cleared`.
-
-A completed non-empty phrase produces `input_audio_buffer.committed`, then `conversation.item.input_audio_transcription.delta`, then `conversation.item.input_audio_transcription.completed`. The delta is a per-phrase transcript, not token-by-token output. Unknown events and invalid base64 audio produce an `error` event. If the engine is unavailable, an error event is sent and the connection is closed.
-
-Convert an input file to raw PCM suitable for this protocol with FFmpeg:
+## Examples
 
 ```bash
-ffmpeg -i input.mp3 -f s16le -acodec pcm_s16le -ac 1 -ar 24000 output.pcm
+curl http://localhost:58000/v1/engines
+curl http://localhost:58000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-code27-CHANGE_ME" \
+  -d '{"model": "ollama/qwen2.5:7b", "messages": [{"role": "user", "content": "Say hello in one word."}]}'
+curl -F file=@common/sample.wav -F model=whisper-1 -F language=fr \
+  http://localhost:58001/v1/audio/transcriptions
 ```
 
-A minimal Python client using `websockets` can read chunks from this raw file and send them as JSON:
+OpenAI Python SDK (`pip install openai`): `base_url="http://localhost:58000/v1"` + client key for chat, `base_url="http://localhost:58001/v1"` + any key for transcription.
+
+Wake-on-LAN client (`common/llm_client.py`):
 
 ```python
-import asyncio
-import base64
-import json
-import websockets
+from common.llm_client import llm
 
-
-async def stream_pcm(path):
-    async with websockets.connect("ws://localhost:48000/v1/realtime") as socket:
-        print(await socket.recv())
-        with open(path, "rb") as audio:
-            while chunk := audio.read(4800):
-                await socket.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")}))
-        await socket.send(json.dumps({"type": "input_audio_buffer.commit"}))
-        try:
-            while True:
-                print(await asyncio.wait_for(socket.recv(), timeout=10))
-        except asyncio.TimeoutError:
-            pass
-
-
-asyncio.run(stream_pcm("output.pcm"))
+print(llm.call("You are helpful.", "Say hello in one word."))
+print(llm.transcribe("common/sample.wav"))
+print(client.transcribe_and_call("common/sample.wav", "Summarize in one sentence."))
 ```
+
+The module-level `llm` is the singleton client: it is built from `cfg.common.llm_gateway` (`server_ip`, `port`, `stt_port`, `server_mac`, `wakeup_port`, `default_model`) and `LLMGatewayClient()` always returns that same instance. The client TCP-checks both ports, sends a WOL magic packet when the machine is off, waits for it to come back, then calls the gateways. Every method returns `{"content": str}` or `{"error": str}` and has an async variant (`acall`, `atranscribe`, `atranscribe_and_call`, `alist`).
+
+## Power management (`activity.py`)
+
+The gateways refresh `/tmp/activity.lock` on each request (except `/health`). `/wol-ack` starts the suspend monitor after a WOL wakeup; after 120 s of inactivity it schedules `sudo systemctl suspend` (30 s delay). Run `python activity.py --serve` (API on port `llm_gateway.activity_port`, default `58002`) or `python activity.py` for the monitor alone — what `linux/wol-detect.sh` launches at startup when `/tmp/wol` exists. Remote control from the shared lib: `Utils.shutdown_pc()` POSTs `/wol-ack` to `llm_gateway.server_ip:activity_port` so the PC suspends on inactivity, and `Utils.send_wol()` broadcasts the magic packet (`wakeup_port`) to wake it back.
 
 ## Testing
 
-The automated tests use a fake engine and do not require `faster-whisper` or model downloads. Install the test dependencies, then run the requested command from the project root:
+| Suite | Command | Needs |
+|---|---|---|
+| All parts of `tests/` | `python common/tests/test_all.py` | running whisper proxy + LLM proxy + engines; auto-discovers `tests/` under one progress bar; part names filter (`... router selftest`) |
+| Router filter units | `python -m pytest tests/test_router_filter.py` | nothing |
+| Whisper units (fake engine) | `python -m pytest tests/test_openai_audio.py` | nothing |
+| Client tests (contract + integration) | `python -m pytest common/tests/test_llm_client.py` | contract: nothing; live: running LLM proxy + whisper proxy; target from `cfg.common.llm_gateway`, run from repo root |
+| LLM proxy integration | `python -m pytest tests/test_inference.py` | running proxy + engines; target from `cfg.common.llm_gateway.port` |
+| End-to-end self-test | `python tests/selftest.py` | running whisper proxy, `ffmpeg`, `common/sample.wav` |
+| Latency benchmark | `python tests/perf_bench.py` | running LLM proxy + engines; whisper proxy optional (transcription skipped when its port is closed) |
 
-```bash
-pip install fastapi uvicorn python-multipart websockets httpx pytest
-python -m pytest -v
-```
-
-`faster-whisper` is listed as a runtime dependency, but the tests intentionally do not import it except in the optional real-model test. `tests/test_real_whisper.py` is skipped unless both `tests/sample.wav` and an importable `faster-whisper` installation are available. If both are available, the test loads the CPU model and transcribes that sample, which may download model weights.
-
-Manual health check:
-
-```bash
-curl http://localhost:48000/health
-```
-
-Manual model listing:
-
-```bash
-curl http://localhost:48000/v1/models
-```
-
-Manual transcription tests can use any supported format from the curl examples above. Real inference requires the appropriate model and audio dependencies; the unit suite does not.
+`tests/conftest.py` adds a colored progress bar (`FAKELLM_BAR=0/1`) and a per-test recap. The self-test prints one line per check and exits 0 only if all 8 pass. The master runner runs each part as an isolated subprocess under one fractional progress bar and exits 0 only if every part passes.
 
 ## Troubleshooting
 
-- **Import or model download failure:** confirm the Python environment has `faster-whisper` installed and can access model files. The first run may download weights.
-- **CUDA initialization failure:** use `WHISPER_MODE=CPU`, or install a CUDA-compatible CTranslate2 environment before selecting GPU mode.
-- **HTTP 503:** the application engine is not initialized; check startup logs and model availability.
-- **HTTP 500:** inspect the detail field and service logs for the underlying transcription exception.
-- **No realtime phrase result:** ensure the audio is little-endian PCM16, mono, 24 kHz. The detector expects RMS at least 500 for speech and requires at least 0.3 seconds of speech; silence must persist for 0.7 seconds to trigger automatic transcription. You can send `input_audio_buffer.commit` to submit explicitly.
-- **Upload response format error:** only `json`, `text`, `verbose_json`, `srt`, and `vtt` are accepted.
-
-## Project layout
-
-```text
-whisper_gateway/
-├── README.md
-├── conftest.py
-├── llm_gateway.py
-├── openai_audio.py
-├── requirements.txt
-├── whisper_engine.py
-└── tests/
-    ├── test_llm_gateway.py
-    ├── test_openai_audio.py
-    └── test_real_whisper.py
-```
-
-## Roadmap
-
-An LLM integration may be considered later. It is intentionally out of scope for this Whisper-only gateway.
-
-## How to test
-
-Three levels, from fastest to most complete.
-
-### 1. Unit tests (no server, no GPU, fake engine)
-
-```
-pytest tests/test_openai_audio.py tests/test_llm_gateway.py -v
-```
-
-They check: model list, the five response formats, parameter forwarding, any model name, Bearer header, `400`/`422`/`500`/`503` errors, `.ogg` upload, SRT/VTT timestamps, silence detection, the realtime event sequence, `session.update`, `clear`, unknown events, missing engine.
-
-### 2. End-to-end self-test (running server, real Whisper)
-
-Terminal 1:
-
-```
-python llm_gateway.py
-```
-
-Terminal 2:
-
-```
-pip install requests websockets
-python tests/selftest.py
-```
-
-Optional arguments: `python tests/selftest.py [wav_file] [base_url]`.
-
-It needs `tests/sample.wav` (a short speech file). The OGG file and the long WAV used for the streaming check are generated and deleted by the script.
-
-It runs 8 checks and prints one line per check, then a total:
-
-```
-PASS  health           {"status":"ok"}
-PASS  models           whisper-1
-PASS  wav json         ...
-PASS  ogg              ...
-PASS  formats          text, srt, verbose_json
-PASS  errors           422 and 400 as expected
-PASS  live single      ...
-PASS  live streaming   2/3 segments before end of upload
-
-8/8 passed
-```
-
-The `live streaming` check also prints each segment with its arrival time. A segment marked `live` arrived before the end of the upload, which proves transcription happens as you speak. The last segment normally arrives after the upload, because it is triggered by the final commit.
-
-The exit code is `0` if everything passes, `1` otherwise.
-
-### 3. Real Whisper through pytest (optional)
-
-Put a short speech file at `tests/sample.wav`, then:
-
-```
-pytest tests/test_real_whisper.py -v
-```
-
-### Manual checks
-
-```
-curl -s http://localhost:PORT/v1/models
-curl -s http://localhost:PORT/v1/audio/transcriptions -F file=@tests/sample.wav -F response_format=verbose_json
-python tests/live_demo.py tests/sample.wav
-```
-
-Legacy endpoints are untouched: `curl http://localhost:PORT/health` still returns `{"status": "ok"}`.
+- **503 (Whisper):** engine not initialized; check startup logs and that `faster-whisper` is installed; the first run may download weights. CUDA failure → set `whisper.mode: CPU` in the config YAML. Multi-GPU box picking the wrong card → set `whisper.gpu_index` to the right **CUDA** device index (0-based; it can differ from the `nvidia-smi` index).
+- **404 on chat:** unknown `engine/model` prefix; model lists refresh only at proxy startup.
+- **401:** source IP not in `trusted_ips` and missing/invalid `Bearer` key — check `router.yaml`.
+- **403:** a filter raised `RejectRequest` — inspect `filters/<client>_filter.py` and the `REJECTED` line in `requests.log`. Filter edits need a proxy restart.
+- **No realtime result:** audio must be little-endian PCM16, mono, 24 kHz; ~0.3 s speech (RMS ≥ 30) then ~0.7 s silence.
+- **Machine does not wake:** check the MAC address, the WOL port and that the NIC accepts magic packets.

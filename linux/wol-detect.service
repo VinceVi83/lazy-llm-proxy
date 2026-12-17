@@ -4,7 +4,10 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=#PROJECT_PATH#/wol-detect.sh
+Environment=PROJECT_PATH=#PROJECT_PATH#
+Environment=PYTHON_PATH=#PYTHON_PATH#
+Environment=LOG_PATH=#LOG_PATH#
+ExecStart=#PROJECT_PATH#/linux/wol-detect.sh
 
 [Install]
 WantedBy=multi-user.target

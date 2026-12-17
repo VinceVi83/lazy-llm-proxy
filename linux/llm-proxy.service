@@ -1,0 +1,19 @@
+[Unit]
+Description=LLM Proxy
+After=network.target
+
+[Service]
+Type=simple
+User=#USER#
+Group=#USER#
+ExecStart=#PYTHON_PATH# #PROJECT_PATH#/llm_proxy.py
+Restart=always
+RestartSec=3
+# Bound graceful shutdown: in-flight engine calls can take up to CFG_ENGINE_TIMEOUT
+# (600 s read); without this, a restart during a long generation waits the systemd
+# default 90 s, then SIGKILLs with "Failed with result 'timeout'".
+TimeoutStopSec=30
+WorkingDirectory=#PROJECT_PATH#
+
+[Install]
+WantedBy=multi-user.target

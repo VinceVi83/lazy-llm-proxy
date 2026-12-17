@@ -1,35 +1,57 @@
+"""Live inference tests against the running proxy: engines, chat, streaming and router auth."""
+
+import ipaddress
 import json
-import os
+import re
+import socket
+import subprocess
 import sys
+from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import pytest
+import yaml
 
-PROXY_URL = os.environ.get("PROXY_URL", "http://127.0.0.1:48001")
-LONG_PROMPT = "Explique en détail, en au moins cinq paragraphes, le fonctionnement d'un moteur d'inférence pour modèles de langage."
-SHORT_PROMPT = "Combien font 17 + 25 ? Réponds uniquement par le chiffre."
-MIN_LONG_LENGTH = 800
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from common.conf_manager import cfg
+
+# LLM proxy port comes from cfg (deployment-dependent).
+CFG_PROXY_URL = f"http://127.0.0.1:{cfg.common.llm_gateway.port}"
+CFG_LONG_PROMPT = "Explique en détail, en au moins cinq paragraphes, le fonctionnement d'un moteur d'inférence pour modèles de langage."
+CFG_SHORT_PROMPT = "Combien font 17 + 25 ? Réponds uniquement par le chiffre."
+CFG_CALC_PROMPT = "Combien font 2+2 ? Réponds uniquement par le chiffre."
+CFG_MIN_LONG_LENGTH = 800
+CFG_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CFG_ROUTER_CONFIG_PATH = CFG_PROJECT_ROOT / "router.yaml"
+CFG_REQUEST_LOG_PATH = CFG_PROJECT_ROOT / "requests.log"
 
 
-def get(path: str) -> httpx.Response:
-    """Send a GET request to the proxy."""
-    return httpx.get(f"{PROXY_URL}{path}", timeout=60)
+def get(path: str, base_url: str | None = None) -> httpx.Response:
+    return httpx.get(f"{base_url or CFG_PROXY_URL}{path}", timeout=60)
 
 
-def post(path: str, body: dict, stream: bool = False) -> httpx.Response:
-    """Send a POST request to the proxy with a JSON body."""
+def post(
+    path: str,
+    body: dict,
+    stream: bool = False,
+    base_url: str | None = None,
+    headers: dict | None = None,
+) -> httpx.Response:
+    base = base_url or CFG_PROXY_URL
     if stream:
-        return httpx.stream("POST", f"{PROXY_URL}{path}", json=body, timeout=None)
-    return httpx.post(f"{PROXY_URL}{path}", json=body, timeout=300)
+        return httpx.stream("POST", f"{base}{path}", json=body, timeout=None, headers=headers)
+    return httpx.post(f"{base}{path}", json=body, timeout=300, headers=headers)
 
 
 def active_engines() -> list[str]:
-    """Return the names of the active engines reported by the proxy."""
     return get("/v1/engines").json()["data"]
 
 
 def pick_model(engine: str) -> str:
-    """Choose the model used for tests: default_model if set, else the first model of the engine."""
     body = get(f"/v1/engines/{engine}/models").json()
     return body["default_model"] or body["data"][0]["id"]
 
@@ -38,7 +60,6 @@ ENGINES = active_engines()
 
 
 def test_engines_endpoint_lists_active_engines():
-    """The engines endpoint returns a count matching the names list."""
     body = get("/v1/engines").json()
     assert body["object"] == "list"
     assert body["count"] == len(body["data"])
@@ -47,7 +68,6 @@ def test_engines_endpoint_lists_active_engines():
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_engine_models_endpoint(engine):
-    """Each active engine exposes its models, and a model is available for tests."""
     response = get(f"/v1/engines/{engine}/models")
     assert response.status_code == 200
     body = response.json()
@@ -56,7 +76,6 @@ def test_engine_models_endpoint(engine):
 
 
 def test_unknown_engine_returns_404():
-    """An unknown engine name is rejected in OpenAI error format."""
     response = post("/v1/engines/unknown/chat/completions", {"model": "x", "messages": []})
     assert response.status_code == 404
     assert "error" in response.json()
@@ -64,7 +83,6 @@ def test_unknown_engine_returns_404():
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_engine_chat_completion(engine):
-    """A simple chat request through the engine endpoint returns a completion."""
     model = pick_model(engine)
     response = post(
         f"/v1/engines/{engine}/chat/completions",
@@ -76,13 +94,12 @@ def test_engine_chat_completion(engine):
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_engine_chat_short_answer(engine):
-    """A deterministic short question returns the expected answer."""
     model = pick_model(engine)
     response = post(
         f"/v1/engines/{engine}/chat/completions",
         {
             "model": model,
-            "messages": [{"role": "user", "content": SHORT_PROMPT}],
+            "messages": [{"role": "user", "content": CFG_SHORT_PROMPT}],
             "temperature": 0,
             "max_tokens": 256,
         },
@@ -93,26 +110,24 @@ def test_engine_chat_short_answer(engine):
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_engine_chat_long_answer(engine):
-    """A long non-streamed answer is long enough and ends normally."""
     model = pick_model(engine)
     response = post(
         f"/v1/engines/{engine}/chat/completions",
         {
             "model": model,
-            "messages": [{"role": "user", "content": LONG_PROMPT}],
+            "messages": [{"role": "user", "content": CFG_LONG_PROMPT}],
             "temperature": 0,
             "max_tokens": 800,
         },
     )
     assert response.status_code == 200
     choice = response.json()["choices"][0]
-    assert len(choice["message"]["content"]) >= MIN_LONG_LENGTH
+    assert len(choice["message"]["content"]) >= CFG_MIN_LONG_LENGTH
     assert choice["finish_reason"] in ("stop", "length")
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_engine_chat_completion_rejects_missing_model(engine):
-    """Without model in the body, the proxy returns 400 even if a default exists for tests."""
     response = post(
         f"/v1/engines/{engine}/chat/completions",
         {"messages": [{"role": "user", "content": "bonjour"}]},
@@ -123,7 +138,6 @@ def test_engine_chat_completion_rejects_missing_model(engine):
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_routed_chat_completion(engine):
-    """The prefixed model on /v1/chat/completions routes to the right engine."""
     model = pick_model(engine)
     response = post(
         "/v1/chat/completions",
@@ -134,14 +148,12 @@ def test_routed_chat_completion(engine):
 
 
 def test_routed_chat_rejects_missing_model():
-    """Without model, /v1/chat/completions returns 400 in OpenAI error format."""
     response = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "bonjour"}]})
     assert response.status_code == 400
     assert "error" in response.json()
 
 
 def test_routed_chat_rejects_unknown_model():
-    """An unknown prefixed model returns 404 in OpenAI error format."""
     response = post("/v1/chat/completions", {"model": "nope/nope", "messages": []})
     assert response.status_code == 404
     assert "error" in response.json()
@@ -149,11 +161,10 @@ def test_routed_chat_rejects_unknown_model():
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_engine_chat_streaming_long(engine):
-    """A long streamed answer delivers several chunks, a long assembled text, and the end marker."""
     model = pick_model(engine)
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": LONG_PROMPT}],
+        "messages": [{"role": "user", "content": CFG_LONG_PROMPT}],
         "stream": True,
         "temperature": 0,
         "max_tokens": 800,
@@ -175,9 +186,154 @@ def test_engine_chat_streaming_long(engine):
             text += delta.get("content") or ""
             chunks += 1
     assert chunks > 1
-    assert len(text) >= MIN_LONG_LENGTH
+    assert len(text) >= CFG_MIN_LONG_LENGTH
     assert done
 
 
+def load_router_config() -> dict:
+    return yaml.safe_load(CFG_ROUTER_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+
+
+def local_ipv4_addresses() -> list[str]:
+    try:
+        listing = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=5
+        ).stdout
+        addresses = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)/", listing)
+    except (OSError, subprocess.SubprocessError):
+        addresses = []
+    if not addresses:
+        try:
+            addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+        except OSError:
+            addresses = []
+    return addresses
+
+
+def untrusted_base_url() -> str | None:
+    parsed = urlparse(CFG_PROXY_URL)
+    if parsed.hostname not in ("127.0.0.1", "localhost"):
+        return None
+    trusted = [
+        ipaddress.ip_network(item, strict=False)
+        for item in load_router_config().get("trusted_ips") or []
+    ]
+    port = parsed.port or 80
+    for candidate in local_ipv4_addresses():
+        address = ipaddress.ip_address(candidate)
+        if address.is_loopback or any(address in net for net in trusted):
+            continue
+        url = f"http://{candidate}:{port}"
+        try:
+            probe = post("/v1/chat/completions", {"model": "nope/nope", "messages": []}, base_url=url)
+        except httpx.HTTPError:
+            continue
+        if probe.status_code == 401:
+            return url
+    return None
+
+
+def request_log_text() -> str:
+    return CFG_REQUEST_LOG_PATH.read_text(encoding="utf-8") if CFG_REQUEST_LOG_PATH.exists() else ""
+
+
+def test_router_trusted_ip_bypasses_without_api_key():
+    engine = ENGINES[0]
+    response = post(
+        "/v1/chat/completions",
+        {
+            "model": f"{engine}/{pick_model(engine)}",
+            "messages": [{"role": "user", "content": CFG_SHORT_PROMPT}],
+            "temperature": 0,
+        },
+    )
+    assert response.status_code == 200
+    assert "42" in response.json()["choices"][0]["message"]["content"]
+    log = request_log_text()
+    if log:
+        assert "bypass" in log
+
+
+def test_router_trusted_ip_ignores_any_api_key():
+    response = post(
+        "/v1/chat/completions",
+        {"model": "nope/nope", "messages": []},
+        headers={"Authorization": "Bearer bogus-key"},
+    )
+    assert response.status_code == 404
+    assert "error" in response.json()
+
+
+def test_router_untrusted_ip_without_key_returns_401():
+    base = untrusted_base_url()
+    if base is None:
+        pytest.fail("no untrusted local IP: no interface outside trusted_ips")
+    body = {"model": "nope/nope", "messages": []}
+    missing = post("/v1/chat/completions", body, base_url=base)
+    invalid = post(
+        "/v1/chat/completions", body, base_url=base, headers={"Authorization": "Bearer nope"}
+    )
+    assert missing.status_code == 401
+    assert invalid.status_code == 401
+    assert "error" in invalid.json()
+
+
+def test_router_untrusted_ip_with_valid_key_reaches_engine():
+    base = untrusted_base_url()
+    if base is None:
+        pytest.fail("no untrusted local IP: no interface outside trusted_ips")
+    clients = load_router_config().get("clients") or {}
+    if not clients:
+        pytest.fail("no client configured in router.yaml")
+    name, entry = next(iter(clients.items()))
+    api_key = str(entry.get("api_key") or "")
+    if not api_key:
+        pytest.fail("first client has no api_key in router.yaml")
+    engine = ENGINES[0]
+    response = post(
+        "/v1/chat/completions",
+        {
+            "model": f"{engine}/{pick_model(engine)}",
+            "messages": [{"role": "user", "content": CFG_SHORT_PROMPT}],
+            "temperature": 0,
+        },
+        base_url=base,
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert response.status_code == 200
+    assert "42" in response.json()["choices"][0]["message"]["content"]
+    log = request_log_text()
+    if log:
+        assert f"client={name}" in log
+
+
+def test_router_filter_rewrites_2_plus_2_prompt():
+    base = untrusted_base_url()
+    if base is None:
+        pytest.fail("no untrusted local IP: no interface outside trusted_ips")
+    entry = (load_router_config().get("clients") or {}).get("calc") or {}
+    api_key = str(entry.get("api_key") or "")
+    if not api_key:
+        pytest.fail("no 'calc' client with api_key in router.yaml")
+    engine = ENGINES[0]
+    response = post(
+        "/v1/chat/completions",
+        {
+            "model": f"{engine}/{pick_model(engine)}",
+            "messages": [{"role": "user", "content": CFG_CALC_PROMPT}],
+            "temperature": 0,
+        },
+        base_url=base,
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert response.status_code == 200
+    content = response.json()["choices"][0]["message"]["content"]
+    assert "8" in content
+    log = request_log_text()
+    if log:
+        assert "client=calc" in log
+        assert "4+4" in log
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))

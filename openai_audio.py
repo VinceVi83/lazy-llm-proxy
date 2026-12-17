@@ -1,6 +1,9 @@
+"""OpenAI-compatible audio routes: file transcription and realtime WebSocket session."""
+
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
 import struct
@@ -10,8 +13,8 @@ import wave
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse
 
-import logging
-logging.basicConfig(level=logging.INFO)
+from common.conf_manager import cfg
+
 logger = logging.getLogger("realtime")
 
 router = APIRouter()
@@ -107,13 +110,7 @@ async def create_transcription(
 
 
 class RealtimeSession:
-    """Realtime Audio Transcription Session
-
-Role: Buffer PCM audio, detect phrase-ending silence, and emit transcription events.
-
-Methods:
-  handle_event(event) : Apply a client event and return server events.
-"""
+    """Buffers PCM16 audio, detects phrase-ending silence (RMS-based), transcribes and emits events."""
 
     def __init__(self, engine):
         self.engine = engine
@@ -137,7 +134,7 @@ Methods:
 
     def _finish_phrase(self):
         logger.info("finish speech=%s buffer=%s", self.speech_samples, len(self.buffer))
-        if not self.buffer:
+        if not self.buffer or not self.speech_samples:
             self.buffer.clear()
             self.speech_samples = 0
             self.silence_samples = 0

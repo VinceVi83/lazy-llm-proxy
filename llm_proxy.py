@@ -1,17 +1,28 @@
+"""LLM proxy: OpenAI-compatible aggregator fronting inference engines, with FIFO queues, engine/model routing and client auth."""
+
 import asyncio
+import logging
+import os
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+import uvicorn
+
+from common.conf_manager import cfg
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-ENGINES_CONFIG = {
-    "basalt": {"enabled": True, "url": "http://127.0.0.1:34818", "api_key": "CHANGE_ME_BASALT_KEY", "workers": 1},
-    "ollama": {"enabled": True, "url": "http://127.0.0.1:11434", "api_key": "", "workers": 1},
-    # "strata": {"enabled": True, "url": "http://127.0.0.1:34819", "api_key": "CHANGE_ME_STRATA_KEY", "workers": 1},
-}
+from router_filter import AuthError, RejectRequest, RouterFilter
+
+logger = logging.getLogger(__name__)
+
+CFG_ENGINE_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0)
+
 
 @dataclass
 class Job:
@@ -40,24 +51,20 @@ class Engine:
     tasks: list[asyncio.Task] = field(default_factory=list)
 
     def headers(self) -> dict[str, str]:
-        """Build upstream headers, adding the bearer token when one is set."""
         if self.api_key:
             return {"Authorization": f"Bearer {self.api_key}"}
         return {}
 
     def start(self, client: httpx.AsyncClient) -> None:
-        """Create the FIFO queue and launch the workers."""
         self.queue = asyncio.Queue()
         self.tasks = [asyncio.create_task(self.worker(client)) for _ in range(self.workers)]
 
     async def stop(self) -> None:
-        """Cancel the workers and wait for them to finish."""
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
     async def worker(self, client: httpx.AsyncClient) -> None:
-        """Take jobs in arrival order and execute them until cancelled."""
         while True:
             job: Job = await self.queue.get()
             try:
@@ -68,7 +75,6 @@ class Engine:
                 job.done.set()
 
     async def run(self, client: httpx.AsyncClient, job: Job) -> None:
-        """Execute one job; a streamed job keeps the worker until its stream ends."""
         if job.stream:
             request = client.build_request(job.method, job.url, json=job.body, headers=job.headers)
             response = await client.send(request, stream=True)
@@ -81,27 +87,28 @@ class Engine:
             job.done.set()
 
     async def submit(self, job: Job) -> None:
-        """Place a job at the end of this engine's queue."""
         await self.queue.put(job)
 
 
 def load_engines() -> dict[str, Engine]:
-    """Build Engine objects from ENGINES_CONFIG, keeping only enabled engines."""
+    engines_config = {
+        "basalt": {"enabled": True, "url": "http://127.0.0.1:34818", "api_key": "CHANGE_ME_BASALT_KEY", "workers": 1},
+        "ollama": {"enabled": True, "url": "http://127.0.0.1:11434", "api_key": "", "workers": 1},
+    }
     return {
         name: Engine(
             name=name,
-            url=cfg["url"].rstrip("/"),
-            api_key=cfg["api_key"],
-            default_model=cfg.get("default_model"),
-            workers=cfg["workers"],
+            url=eng_cfg["url"].rstrip("/"),
+            api_key=eng_cfg["api_key"],
+            default_model=eng_cfg.get("default_model"),
+            workers=eng_cfg["workers"],
         )
-        for name, cfg in ENGINES_CONFIG.items()
-        if cfg["enabled"]
+        for name, eng_cfg in engines_config.items()
+        if eng_cfg.get("enabled", False)
     }
 
 
 async def refresh_models(engine: Engine, client: httpx.AsyncClient) -> None:
-    """Fetch the engine model list once; an unreachable engine exposes no models."""
     try:
         response = await client.get(f"{engine.url}/v1/models", headers=engine.headers())
         response.raise_for_status()
@@ -111,7 +118,6 @@ async def refresh_models(engine: Engine, client: httpx.AsyncClient) -> None:
 
 
 def build_routes(engines: dict[str, Engine]) -> dict[str, Engine]:
-    """Map every prefixed model id (engine/model) to the engine that serves it."""
     routes: dict[str, Engine] = {}
     for engine in engines.values():
         for model in engine.models:
@@ -120,28 +126,29 @@ def build_routes(engines: dict[str, Engine]) -> dict[str, Engine]:
 
 
 def pick_model(engine: Engine) -> str | None:
-    """Return the default model when set, otherwise the first model of the engine."""
     if engine.default_model:
         return engine.default_model
     return engine.models[0] if engine.models else None
 
 
 def openai_error(status: int, message: str) -> JSONResponse:
-    """Return an error in the OpenAI error format."""
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": "invalid_request_error", "code": None}},
     )
 
 
-def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
-    """Create the proxy application; engines can be injected for tests."""
+def create_app(
+    engines: dict[str, Engine] | None = None,
+    router_config: str | None = "router.yaml",
+) -> FastAPI:
     state: dict[str, Any] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        state["router"] = RouterFilter(router_config) if router_config else None
         active = engines if engines is not None else load_engines()
-        async with httpx.AsyncClient(timeout=None) as client:
+        async with httpx.AsyncClient(timeout=CFG_ENGINE_TIMEOUT) as client:
             await asyncio.gather(*(refresh_models(e, client) for e in active.values()))
             for engine in active.values():
                 engine.start(client)
@@ -154,8 +161,15 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
 
     app = FastAPI(lifespan=lifespan)
 
+    @app.middleware("http")
+    async def refresh_activity_lock(request: Request, call_next):
+        if request.url.path != "/health":
+            Path("/tmp/activity.lock").touch()
+        return await call_next(request)
+
     async def dispatch(engine: Engine, path: str, body: dict[str, Any]):
-        """Queue an upstream call on the engine and return its response to the client."""
+        started = time.monotonic()
+        model_label = body.get("model", "?")
         stream = bool(body.get("stream"))
         loop = asyncio.get_running_loop()
         job = Job(
@@ -167,7 +181,16 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
             future=loop.create_future(),
         )
         await engine.submit(job)
-        response = await job.future
+        try:
+            response = await job.future
+        except httpx.TimeoutException as exc:
+            logger.warning("%s %s -> 504 after %.1fs", engine.name, model_label, time.monotonic() - started)
+            return openai_error(504, f"engine '{engine.name}' timed out after {CFG_ENGINE_TIMEOUT.read:.0f}s: {exc}")
+        except httpx.HTTPError as exc:
+            logger.warning("%s %s -> 503 after %.1fs", engine.name, model_label, time.monotonic() - started)
+            return openai_error(503, f"engine '{engine.name}' unavailable: {exc}")
+        logger.info("%s %s -> %d in %.1fs%s", engine.name, model_label, response.status_code,
+                    time.monotonic() - started, " (stream)" if stream else "")
 
         if stream:
             if response.status_code >= 400:
@@ -183,15 +206,30 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
                     async for chunk in response.aiter_bytes():
                         yield chunk
                 finally:
+                    # The dispatch INFO line only measured time-to-SSE-headers; this
+                    # closes the loop with the real stream duration (and reveals
+                    # client disconnects / mid-stream stalls).
                     job.done.set()
+                    logger.info("%s %s stream closed after %.1fs", engine.name, model_label,
+                                time.monotonic() - started)
 
             return StreamingResponse(relay(), media_type="text/event-stream")
 
         return JSONResponse(status_code=response.status_code, content=response.json())
 
+    def guarded(request: Request, endpoint: str, body: dict[str, Any]):
+        router: RouterFilter | None = state.get("router")
+        if router is None:
+            return body, None
+        try:
+            return router.apply(request, endpoint, body), None
+        except AuthError:
+            return None, openai_error(401, "invalid or missing API key")
+        except RejectRequest as exc:
+            return None, openai_error(403, str(exc) or "request rejected by filter")
+
     @app.get("/v1/models")
     async def list_models() -> dict:
-        """List every model of the active engines, prefixed by engine name."""
         data = [
             {"id": model_id, "object": "model", "owned_by": engine.name}
             for model_id, engine in state["routes"].items()
@@ -200,13 +238,11 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
 
     @app.get("/v1/engines")
     async def list_engines() -> dict:
-        """Return the number of active engines and their names."""
         names = list(state["engines"].keys())
         return {"object": "list", "count": len(names), "data": names}
 
     @app.get("/v1/engines/{engine_name}/models")
     async def engine_models(engine_name: str):
-        """List the models of one engine, with its default model."""
         engine = state["engines"].get(engine_name)
         if engine is None:
             return openai_error(404, f"engine '{engine_name}' not found")
@@ -219,8 +255,10 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request):
-        """Route a chat request to the engine owning the prefixed model."""
         body = await request.json()
+        body, error = guarded(request, "/v1/chat/completions", body)
+        if error is not None:
+            return error
         model_id = body.get("model", "")
         if not model_id:
             return openai_error(400, "missing 'model'")
@@ -232,8 +270,10 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
 
     @app.post("/v1/responses")
     async def responses(request: Request):
-        """Route a responses request to the engine owning the prefixed model."""
         body = await request.json()
+        body, error = guarded(request, "/v1/responses", body)
+        if error is not None:
+            return error
         model_id = body.get("model", "")
         if not model_id:
             return openai_error(400, "missing 'model'")
@@ -245,22 +285,26 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
 
     @app.post("/v1/engines/{engine_name}/chat/completions")
     async def engine_chat_completions(engine_name: str, request: Request):
-        """Send a chat request to a named engine, using the bare model name."""
+        body = await request.json()
+        body, error = guarded(request, f"/v1/engines/{engine_name}/chat/completions", body)
+        if error is not None:
+            return error
         engine = state["engines"].get(engine_name)
         if engine is None:
             return openai_error(404, f"engine '{engine_name}' not found")
-        body = await request.json()
         if not body.get("model"):
             return openai_error(400, "missing 'model'")
         return await dispatch(engine, "/v1/chat/completions", body)
 
     @app.post("/v1/engines/{engine_name}/responses")
     async def engine_responses(engine_name: str, request: Request):
-        """Send a responses request to a named engine, using the bare model name."""
+        body = await request.json()
+        body, error = guarded(request, f"/v1/engines/{engine_name}/responses", body)
+        if error is not None:
+            return error
         engine = state["engines"].get(engine_name)
         if engine is None:
             return openai_error(404, f"engine '{engine_name}' not found")
-        body = await request.json()
         if not body.get("model"):
             return openai_error(400, "missing 'model'")
         return await dispatch(engine, "/v1/responses", body)
@@ -270,6 +314,5 @@ def create_app(engines: dict[str, Engine] | None = None) -> FastAPI:
 app = create_app()
 
 if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(app, host="192.168.0.16", port=48001)
+    RouterFilter("router.yaml")
+    uvicorn.run(app, host="0.0.0.0", port=int(cfg.common.llm_gateway.port))

@@ -1,0 +1,15 @@
+[Unit]
+Description=Raspberry Pi Proxy (WOL wakeup + forward to the AI PC)
+After=network.target
+
+[Service]
+Type=simple
+User=#USER#
+Group=#USER#
+ExecStart=#PYTHON_PATH# #PROJECT_PATH#/rpi-proxy.py
+Restart=always
+RestartSec=3
+WorkingDirectory=#PROJECT_PATH#
+
+[Install]
+WantedBy=multi-user.target

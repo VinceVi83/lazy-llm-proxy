@@ -3,10 +3,16 @@ import os
 import struct
 import sys
 import types
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openai_audio import RealtimeSession, format_timestamp, rms, router, set_engine_getter
+
+BAR_OPTIONS = {"title": "audio"}
 
 
 class FakeEngine:
@@ -143,3 +149,7 @@ def test_realtime_websocket_update_and_silence_sequence():
             websocket.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 17000)).decode()})
             assert [websocket.receive_json()["type"] for _ in range(3)] == ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
     assert engine.calls[0][1:] == ("ja", "guide", 0.0)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

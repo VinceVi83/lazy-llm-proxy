@@ -5,3 +5,6 @@ websockets
 faster-whisper
 pytest
 httpx
+pyyaml
+requests
+fastmcp

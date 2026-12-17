@@ -1,15 +1,15 @@
 [Unit]
-Description=LLM Gateway
+Description=Whisper Proxy
 After=network.target
 
 [Service]
 Type=simple
 User=#USER#
 Group=#USER#
-ExecStart=#PYTHON_PATH# #PROJECT_PATH#/llm-gateway.py
+ExecStart=#PYTHON_PATH# #PROJECT_PATH#/whisper_proxy.py
 Restart=always
 RestartSec=3
-WorkingDirectory=#PROJECT_PATH#/llm-gateway
+WorkingDirectory=#PROJECT_PATH#
 
 [Install]
 WantedBy=multi-user.target
