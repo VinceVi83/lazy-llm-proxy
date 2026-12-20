@@ -27,11 +27,11 @@ pip install -r requirements.txt
 
 ### Router (`router.yaml`)
 
-Git-ignored; create it per deployment with the client API keys, trusted IPs and logged keys (example in `README.md`, *Client authentication and filtering*). Per-client filter files live in `filters/`, generated from a template at startup if missing.
+Git-ignored; create it per deployment with the client API keys, trusted IPs and logged request fields (`log_fields` / `hide_fields`; example in `README.md`, *Client authentication and filtering*). Per-client filter files live in `filters/`, generated from a template at startup if missing; request logs need no key — fixed location `~/Documents/<project>/`: identified clients log to `requests/<machine>.log` (`<machine>` = the `clients` entry matching the request's `api_key`), trusted-IP bypass to `requests.log` next to it.
 
 ### Engines
 
-Edit the dict inside `load_engines()` in `llm_proxy.py` (`enabled`, `url`, `api_key`, `workers`, optional `default_model`). The proxy discovers the models of every enabled engine at startup.
+Edit the dict inside `load_engines()` in `llm_proxy.py` (`enabled`, `url`, `api_key`, `workers`, optional `default_model`). The proxy discovers the models of every enabled engine at startup and re-discovers them on demand: any call missing an element (empty model list, unrouted model) triggers exactly one refresh plus one retry — failures are logged, no background retry — so an engine that starts after the proxy is picked up without a restart.
 
 ### Shared configuration (`common/`)
 
@@ -92,7 +92,7 @@ Use `common/llm_client.py` (`LLMGatewayClient`): it wakes the machine via WOL wh
 
 `rpi-proxy.py` forwards requests to the AI PC and wakes it via WOL. The Pi deployment is deliberately separate from the AI PC one: the Pi **sends** the magic packets (outbound UDP broadcast to `255.255.255.255:9`) and never receives them, so `linux/rpi/` carries its own `install.sh`/`uninstall.sh` and its own `rpi-proxy.service` — no WoL reception, no sleep hook, and `linux/install.sh` (which globs `linux/*.service` only, no recursion) never picks the Pi unit up; the reverse holds too.
 
-On the Pi port, `GET /v1/models` returns the AI PC gateway model list merged with the whisper entries (fetched from `llm_gateway.stt_port`; the LLM-only list when STT is unreachable). `/v1/audio/*` and the `/v1/realtime` WebSocket are routed to the STT port, everything else to the LLM gateway (`llm_gateway.server_port`). `linux/rpi/install.sh` stamps `llm_gateway.mode: rpi` in the shared config (and `linux/install.sh` stamps `pc` on the AI PC side), so the machine role is explicit in the YAML; `rpi-proxy.py` and the test suite read it.
+On the Pi port, `GET /v1/models` returns the AI PC gateway model list merged with the whisper entries (fetched from `llm_gateway.stt_port`; the LLM-only list when STT is unreachable). `/v1/audio/*` and the `/v1/realtime` WebSocket are routed to the STT port, everything else to the LLM gateway (`llm_gateway.server_port`). Client auth headers (`Authorization`, `x-api-key`, `api-key`, `openai-beta`) are relayed unchanged on HTTP and WebSocket, so the AI PC identifies the real client even from the Pi's trusted IP. While the AI PC is still booting, audio HTTP calls get `503` + `Retry-After: 60` with a `pc_waking_up` error, and `/v1/realtime` accepts the handshake, sends the same `pc_waking_up` error event, then closes with code 1013 (a bare HTTP 403 there would be read by devices as `AUTH_INVALID`). `linux/rpi/install.sh` stamps `llm_gateway.mode: rpi` in the shared config (and `linux/install.sh` stamps `pc` on the AI PC side), so the machine role is explicit in the YAML; `rpi-proxy.py` and the test suite read it.
 
 1. Copy the repository to the Pi (submodule included) and `pip install -r requirements.txt`.
 2. First run creates the runtime YAML under `~/Documents/` on the Pi (its own config, independent from the AI PC).
@@ -109,5 +109,5 @@ sudo linux/rpi/uninstall.sh  # stops + disables + removes the unit and the firew
 ## Troubleshooting
 
 - WOL not working: enable it in BIOS/UEFI, check `ethtool -s eth0 wol g`, UDP broadcast (port 9) and Wi-Fi filtering.
-- 401/403 from the LLM proxy: see `router.yaml`, `filters/<client>_filter.py` and `requests.log`.
+- 401/403 from the LLM proxy: see `router.yaml`, `filters/<client>_filter.py` and the request logs in `~/Documents/<project>/` (`requests/<client>.log` for identified clients, `requests.log` for bypass).
 - Suspension not triggered: the monitor needs `/tmp/activity.lock` untouched for 120 s; `sudo pkill -f activity.py` to prevent suspension during diagnosis.

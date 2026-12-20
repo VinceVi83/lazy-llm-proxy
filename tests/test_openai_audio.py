@@ -1,8 +1,8 @@
 import base64
+import logging
 import os
 import struct
 import sys
-import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -11,8 +11,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openai_audio import RealtimeSession, format_timestamp, rms, router, set_engine_getter
-
-BAR_OPTIONS = {"title": "audio"}
 
 
 class FakeEngine:
@@ -172,6 +170,25 @@ def test_realtime_redundant_commit_after_vad_yields_full_cycle():
     ack = session.handle_event({"type": "input_audio_buffer.commit"})
     assert [item["type"] for item in ack] == ["input_audio_buffer.committed", "conversation.item.input_audio_transcription.delta", "conversation.item.input_audio_transcription.completed"]
     assert len(engine.calls) == 2
+
+
+def test_realtime_levels_logged_on_state_changes_only(caplog):
+    session = RealtimeSession(FakeEngine())
+    with caplog.at_level(logging.INFO, logger="realtime"):
+        for _ in range(3):
+            session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 2000)).decode()})
+        assert "levels=" not in caplog.text
+        session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 2000)).decode()})
+        session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 2000)).decode()})
+        session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(0, 2000)).decode()})
+        session.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm(1200, 2000)).decode()})
+        session.handle_event({"type": "input_audio_buffer.commit"})
+    assert "state=speech_start levels=[1200.0]" in caplog.text
+    assert "state=speech_end levels=[1200.0, 1200.0]" in caplog.text
+    assert "state=speech_resume levels=[1200.0]" in caplog.text
+    assert "state=finish levels=[1200.0]" in caplog.text
+    assert caplog.text.count("levels=") == 4
+    assert not [record for record in caplog.records if record.getMessage().startswith("level=")]
 
 
 def test_realtime_transcription_session_update():

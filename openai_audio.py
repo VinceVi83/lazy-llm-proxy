@@ -130,6 +130,8 @@ class RealtimeSession:
         self.item_index = 0
         self.server_vad = False
         self.session_echo = {}
+        self.levels = []
+        self._speaking = False
 
     def _write_wav(self, audio):
         temporary = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
@@ -146,6 +148,15 @@ class RealtimeSession:
         self.buffer.clear()
         self.speech_samples = 0
         self.silence_samples = 0
+        self.levels = []
+        self._speaking = False
+
+    def _flush_levels(self, state, clear=True):
+        """Log the accumulated chunk levels on a state change: one line, not one per chunk."""
+        if self.levels:
+            logger.info("state=%s levels=%s", state, self.levels)
+            if clear:
+                self.levels = []
 
     @staticmethod
     def _server_vad_enabled(turn_detection):
@@ -158,6 +169,7 @@ class RealtimeSession:
 
     def _finish_phrase(self, force=False):
         logger.info("finish speech=%s buffer=%s force=%s", self.speech_samples, len(self.buffer), force)
+        self._flush_levels("finish")
         if not self.buffer:
             self._reset_buffer()
             return []
@@ -221,13 +233,24 @@ class RealtimeSession:
                 return []
             chunk_samples = len(audio) // 2
             level = rms(audio)
-            logger.info("level=%.1f", level)
             self.buffer.extend(audio[:chunk_samples * 2])
             if level >= 30:
+                if not self._speaking:
+                    self._speaking = True
+                    state = "speech_resume" if self.silence_samples else "speech_start"
+                else:
+                    state = None
+                self.levels.append(round(level, 1))
+                if len(self.levels) > 240:
+                    del self.levels[:120]
+                if state:
+                    self._flush_levels(state, clear=False)
                 self.speech_samples += chunk_samples
                 self.silence_samples = 0
-            elif self.speech_samples:
+            elif self._speaking:
+                self._speaking = False
                 self.silence_samples += chunk_samples
+                self._flush_levels("speech_end")
             if self.server_vad and self.speech_samples >= 7200 and self.silence_samples >= 16800:
                 return self._finish_phrase()
             return []
@@ -247,11 +270,12 @@ async def realtime(websocket: WebSocket):
     try:
         while True:
             event = await websocket.receive_json()
-            logger.info("event type=%s keys=%s", event.get("type"), list(event.keys()))
+            event_type = event.get("type")
+            if event_type != "input_audio_buffer.append":
+                logger.info("event type=%s keys=%s", event_type, list(event.keys()))
             results = await asyncio.to_thread(session.handle_event, event)
             for result in results:
                 logger.info("sent %s", result)
-                logger.info("sent type=%s", result.get("type"))
                 await websocket.send_json(result)
     except WebSocketDisconnect:
         logger.info("device disconnected")

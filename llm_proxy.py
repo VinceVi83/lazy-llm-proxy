@@ -113,8 +113,9 @@ async def refresh_models(engine: Engine, client: httpx.AsyncClient) -> None:
         response = await client.get(f"{engine.url}/v1/models", headers=engine.headers())
         response.raise_for_status()
         engine.models = [item["id"] for item in response.json()["data"]]
-    except (httpx.HTTPError, KeyError, ValueError):
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
         engine.models = []
+        logger.warning("engine '%s': model list refresh failed: %s", engine.name, exc)
 
 
 def build_routes(engines: dict[str, Engine]) -> dict[str, Engine]:
@@ -228,12 +229,28 @@ def create_app(
         except RejectRequest as exc:
             return None, openai_error(403, str(exc) or "request rejected by filter")
 
-    @app.get("/v1/models")
-    async def list_models() -> dict:
-        data = [
+    async def refresh_all_models() -> None:
+        """One on-call re-discovery of every engine.
+
+        A missing element (unrouted model, empty list) means an engine may have
+        started after the proxy or restarted: refresh once and let the caller
+        retry once — refresh_models logs its own failures, no background loop.
+        """
+        await asyncio.gather(*(refresh_models(engine, state["client"]) for engine in state["engines"].values()))
+        state["routes"] = build_routes(state["engines"])
+
+    def model_snapshot() -> list[dict]:
+        return [
             {"id": model_id, "object": "model", "owned_by": engine.name}
             for model_id, engine in state["routes"].items()
         ]
+
+    @app.get("/v1/models")
+    async def list_models() -> dict:
+        data = model_snapshot()
+        if not data:
+            await refresh_all_models()  # one retry on call
+            data = model_snapshot()
         return {"object": "list", "data": data}
 
     @app.get("/v1/engines")
@@ -246,6 +263,9 @@ def create_app(
         engine = state["engines"].get(engine_name)
         if engine is None:
             return openai_error(404, f"engine '{engine_name}' not found")
+        if not engine.models:
+            await refresh_models(engine, state["client"])  # one retry on call
+            state["routes"] = build_routes(state["engines"])
         return {
             "object": "list",
             "engine": engine.name,
@@ -264,6 +284,9 @@ def create_app(
             return openai_error(400, "missing 'model'")
         engine = state["routes"].get(model_id)
         if engine is None:
+            await refresh_all_models()  # one retry on call: the engine may have started late
+            engine = state["routes"].get(model_id)
+        if engine is None:
             return openai_error(404, f"model '{model_id}' not found")
         body["model"] = model_id.split("/", 1)[1]
         return await dispatch(engine, "/v1/chat/completions", body)
@@ -278,6 +301,9 @@ def create_app(
         if not model_id:
             return openai_error(400, "missing 'model'")
         engine = state["routes"].get(model_id)
+        if engine is None:
+            await refresh_all_models()  # one retry on call: the engine may have started late
+            engine = state["routes"].get(model_id)
         if engine is None:
             return openai_error(404, f"model '{model_id}' not found")
         body["model"] = model_id.split("/", 1)[1]

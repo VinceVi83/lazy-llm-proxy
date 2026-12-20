@@ -3,7 +3,7 @@
 A self-hosted FastAPI suite exposing two OpenAI-compatible gateways on the same machine:
 
 - **LLM proxy** (`llm_proxy.py`, port `58000`): aggregates several inference engines (basalt, ollama, …) behind a single OpenAI-compatible API, with `engine/model` prefix routing, per-engine FIFO queues and streaming.
-- **Whisper proxy** (`whisper_proxy.py`, port `58001`): OpenAI-compatible speech-to-text (`/v1/audio/transcriptions`) and real-time transcription over WebSocket (`/v1/realtime`) with automatic end-of-phrase detection.
+- **Whisper proxy** (`whisper_proxy.py`, port `58001`): OpenAI-compatible speech-to-text (`/v1/audio/transcriptions`) and real-time transcription over WebSocket (`/v1/realtime`), commit-driven by default (client-side endpointing) with optional server VAD.
 
 Designed for a local "device" machine (tested with a Code27 device) woken up by Wake-on-LAN and suspended automatically after inactivity.
 
@@ -15,10 +15,11 @@ OpenAI-compatible client / CODE27
         | HTTP :58000 (LLM proxy)
         v
     llm_proxy.py --> router_filter.py (router.yaml)
-        |            ├─ trusted IP  -> bypass: no key, no filter
-        |            └─ client key  -> filters/<client>_filter.py (rewrite / reject 403) + requests.log
+        |            ├─ trusted IP, no/unknown key -> bypass -> requests.log
+        |            └─ client key (even proxied from a trusted IP)
+        |                 -> filters/<client>_filter.py (rewrite / reject 403) + requests/<client>.log
         |
-        | GET /v1/models at startup --> enabled engines
+        | GET /v1/models at startup + on missing model --> enabled engines
         |                              ├─ basalt : http://127.0.0.1:34818
         |                              └─ ollama : http://127.0.0.1:11434
         | HTTP, routed calls / FIFO workers
@@ -45,10 +46,10 @@ Listen ports come from the shared config (`llm_gateway.port` for the LLM proxy, 
 ├── whisper_proxy.py      # Whisper proxy (port 58001)
 ├── openai_audio.py       # OpenAI-compatible HTTP/WS audio routes
 ├── whisper_engine.py     # faster-whisper engine (CPU/GPU)
-├── router_filter.py      # client auth, per-client filters, request log
+├── router_filter.py      # client auth, per-client filters, per-client request logs
 ├── example_filter.py     # public example of a client filter
 ├── activity.py           # /wol-ack endpoint + inactivity monitor (suspend)
-├── rpi-proxy.py          # Raspberry Pi side: WOL wakeup + forward to the AI PC (merged /v1/models, audio to STT port)
+├── rpi-proxy.py          # Raspberry Pi side: WOL wakeup + forward to the AI PC (merged /v1/models, audio to STT port, auth headers relayed)
 ├── config_example.yaml   # template for the common/ configuration manager
 ├── router.yaml           # deployment config: trusted IPs, clients, keys (git-ignored)
 ├── filters/              # per-client filter files, generated at startup (git-ignored)
@@ -76,7 +77,7 @@ Listen ports come from the shared config (`llm_gateway.port` for the LLM proxy, 
 | `POST` | `/v1/engines/{engine}/chat/completions` | Sends to a named engine, bare model name. |
 | `POST` | `/v1/engines/{engine}/responses` | Sends to a named engine, bare model name. |
 
-Each engine owns a FIFO queue and a configurable number of workers; a streamed request holds its worker until the stream ends. Errors use the OpenAI format: 400 missing `model`, 401 bad client key, 403 filter rejection, 404 unknown engine/model. Model lists refresh only at startup.
+Each engine owns a FIFO queue and a configurable number of workers; a streamed request holds its worker until the stream ends. Errors use the OpenAI format: 400 missing `model`, 401 bad client key, 403 filter rejection, 404 unknown engine/model. Model lists are re-discovered on demand: a call missing an element (empty `/v1/models` list, unrouted model, engine without models) refreshes the engines once and retries once — failures are logged, there is no background retry — so engines that start after the proxy, or restart, show up without a proxy restart.
 
 ### Whisper proxy (:58001)
 
@@ -111,23 +112,24 @@ engines_config = {
 Loaded at startup; a malformed YAML or an invalid filter refuses the startup.
 
 ```yaml
-request_log: requests.log
-trusted_ips:            # no API key needed, NO filter applied
+trusted_ips:                 # bypass unless the request carries a known client key
   - 192.168.0.0/24
   - 127.0.0.1/32
 clients:
-  code27:
+  code27:                    # machine name = log file name (requests/code27.log)
     api_key: "sk-code27-CHANGE_ME"
-    filter:             # keys whose values are logged (others listed as hidden)
+    log_fields:              # fields shown in ~/Documents/<project>/requests/code27.log (others listed as hidden)
       - model
       - messages
 ```
 
-- JSON calls carry `Authorization: Bearer <api_key>`; missing/invalid → 401. Trusted IPs bypass the key and the filter.
+- JSON calls carry `Authorization: Bearer <api_key>`; missing/invalid → 401. Trusted IPs bypass the key and the filter — unless the request carries a **known client key**, in which case that client is identified (filter + logging apply), even when proxied (e.g. rpi-proxy forwards the device's key from a trusted IP).
 - `filters_dir` defaults to `filters/` next to the code; override it in `router.yaml` per deployment.
 - One `<client>_filter.py` per client; a missing file gets a generic template at startup (see `example_filter.py`).
 - A filter exposes `handle(endpoint: str, body: dict) -> dict`: return the body (possibly modified) or raise `RejectRequest("reason")` → 403. Loaded once at startup; restart after editing.
-- `requests.log` records date, client, IP, endpoint, body modified, and the `filter` key values only; other keys are listed by name without values.
+- **Per-client request logs** (fixed location, no YAML key): every identified request is written to `~/Documents/<project>/requests/<machine>.log`, where `<machine>` is the `clients` entry whose `api_key` matches the request: a header line (date, client, IP, endpoint, `modified`, `REJECTED`) followed by the request rendered readably — `messages` as `[role] content` lines, other fields as `key: value`.
+- Fields shown: the client's `log_fields` whitelist (the legacy `filter` key is still accepted); without it, every field except ignored ones — the client's `hide_fields`, merged with the top-level `hide_fields` (default: common sampling noise: temperature, top_p, top_k, seed, n, penalties, logprobs). Keys not shown are listed by name in a `hidden:` line.
+- Unidentified requests (trusted-IP bypass) go to the global `~/Documents/<project>/requests.log` (fixed location), rendered with the same ignore list.
 - Only JSON calls go through the router; audio/multipart traffic is never filtered.
 
 ## Examples
@@ -170,7 +172,6 @@ The gateways refresh `/tmp/activity.lock` on each request (except `/health`). `/
 | Client tests (contract + integration) | `python -m pytest common/tests/test_llm_client.py` | contract: nothing; live: running LLM proxy + whisper proxy; target from `cfg.common.llm_gateway`, run from repo root |
 | LLM proxy integration | `python -m pytest tests/test_inference.py` | running proxy + engines; target from `cfg.common.llm_gateway.port` |
 | End-to-end self-test | `python tests/selftest.py` | running whisper proxy, `ffmpeg`, `common/sample.wav` |
-| Latency benchmark | `python tests/perf_bench.py` | running LLM proxy + engines; whisper proxy optional (transcription skipped when its port is closed) |
 
 `tests/conftest.py` adds a colored progress bar (`PROGRESS_BAR=0/1`) and a per-test recap. The self-test prints one line per check and exits 0 only if all 8 pass. The master runner runs each part as an isolated subprocess under one fractional progress bar and exits 0 only if every part passes.
 
@@ -179,6 +180,6 @@ The gateways refresh `/tmp/activity.lock` on each request (except `/health`). `/
 - **503 (Whisper):** engine not initialized; check startup logs and that `faster-whisper` is installed; the first run may download weights. CUDA failure → set `whisper.mode: CPU` in the config YAML. Multi-GPU box picking the wrong card → set `whisper.gpu_index` to the right **CUDA** device index (0-based; it can differ from the `nvidia-smi` index).
 - **404 on chat:** unknown `engine/model` prefix; model lists refresh only at proxy startup.
 - **401:** source IP not in `trusted_ips` and missing/invalid `Bearer` key — check `router.yaml`.
-- **403:** a filter raised `RejectRequest` — inspect `filters/<client>_filter.py` and the `REJECTED` line in `requests.log`. Filter edits need a proxy restart.
+- **403:** a filter raised `RejectRequest` — inspect `filters/<client>_filter.py` and the `REJECTED` line in the client's request log (`~/Documents/<project>/requests/<client>.log`; unidentified traffic stays in `requests.log`). Filter edits need a proxy restart.
 - **No realtime result:** audio must be little-endian PCM16, mono, 24 kHz; ~0.3 s speech (RMS ≥ 30) then ~0.7 s silence.
 - **Machine does not wake:** check the MAC address, the WOL port and that the NIC accepts magic packets.

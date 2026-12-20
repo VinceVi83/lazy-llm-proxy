@@ -23,6 +23,10 @@ def handle(endpoint: str, body: dict) -> dict:
     return body
 '''
 
+# Sampling noise hidden from the logs when no explicit field list is configured.
+DEFAULT_HIDE_FIELDS = ["temperature", "top_p", "top_k", "seed", "n",
+                       "frequency_penalty", "presence_penalty", "logprobs", "top_logprobs"]
+
 
 class RejectRequest(Exception):
     """Raised by a filter to refuse a request (HTTP 403)."""
@@ -33,13 +37,31 @@ class AuthError(Exception):
 
 
 class Client:
-    """A configured client: name, API key, displayed log keys and filter handler."""
+    """A configured client: name, API key, displayed log keys, ignored keys, filter handler and log file."""
 
-    def __init__(self, name: str, api_key: str, log_keys: list[str], handler: Any):
+    def __init__(self, name: str, api_key: str, log_keys: list[str], handler: Any,
+                 hide_keys: list[str] | None = None):
         self.name = name
         self.api_key = api_key
         self.log_keys = log_keys
+        self.hide_keys = hide_keys or []
         self.handler = handler
+        self.logger: logging.Logger | None = None
+
+
+def _field_lines(key: str, value: Any, indent: str) -> list[str]:
+    """Render one request field readably: 'messages' as '[role] content' lines, anything else as JSON."""
+    if key == "messages" and isinstance(value, list) and value and all(isinstance(m, dict) for m in value):
+        lines = [f"{indent}{key}:"]
+        for message in value:
+            content = message.get("content", "")
+            if isinstance(content, str):
+                text = content.replace("\r\n", "\n").replace("\n", f"\n{indent}    ")
+                lines.append(f"{indent}  [{message.get('role', '?')}] {text}")
+            else:
+                lines.append(f"{indent}  " + json.dumps(message, ensure_ascii=False))
+        return lines
+    return [f"{indent}{key}: " + json.dumps(value, ensure_ascii=False)]
 
 
 class RouterFilter:
@@ -51,6 +73,14 @@ class RouterFilter:
         if not isinstance(items, list):
             raise SystemExit("[router_filter] 'trusted_ips' must be a list")
         self.trusted = self._parse_trusted(items)
+        raw_hide = router_cfg.get("hide_fields")
+        self.hide_fields = [str(k) for k in raw_hide] if isinstance(raw_hide, list) else list(DEFAULT_HIDE_FIELDS)
+        # Fixed request-log location (no YAML key): one file per machine in the shared conf dir.
+        self.logs_dir = cfg.config_dir / "requests"
+        try:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SystemExit(f"[router_filter] cannot create request logs dir '{self.logs_dir}': {exc}")
         filters_dir = router_cfg.get("filters_dir")
         if filters_dir is None:
             self.filters_dir = cfg.project_dir / "filters"
@@ -62,7 +92,8 @@ class RouterFilter:
             self.filters_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise SystemExit(f"[router_filter] cannot create filters_dir '{self.filters_dir}': {exc}")
-        self.logger = self._build_logger(router_cfg.get("request_log", "requests.log"))
+        # Bypass traffic (trusted IP, unknown key) has no machine name: one global log.
+        self.main_logger = self._build_logger("main", cfg.config_dir / "requests.log")
         clients = router_cfg.get("clients") or {}
         if not isinstance(clients, dict):
             raise SystemExit("[router_filter] 'clients' must be a mapping")
@@ -88,8 +119,8 @@ class RouterFilter:
             raise SystemExit(f"[router_filter] invalid trusted_ips entry: {exc}")
 
     @staticmethod
-    def _build_logger(path: str) -> logging.Logger:
-        logger = logging.getLogger("router_filter.requests")
+    def _build_logger(name: str, path) -> logging.Logger:
+        logger = logging.getLogger(f"router_filter.{name}")
         logger.setLevel(logging.INFO)
         logger.propagate = False
         for old in list(logger.handlers):
@@ -110,14 +141,19 @@ class RouterFilter:
             key = entry["api_key"]
             if key in self.by_key:
                 raise SystemExit(f"[router_filter] client '{name}': duplicate api_key")
-            log_keys = entry.get("filter") or []
+            log_keys = entry.get("log_fields") or entry.get("filter") or []
             if not isinstance(log_keys, list):
-                raise SystemExit(f"[router_filter] client '{name}': 'filter' must be a list")
+                raise SystemExit(f"[router_filter] client '{name}': 'log_fields' (or legacy 'filter') must be a list")
+            hide_keys = entry.get("hide_fields") or []
+            if not isinstance(hide_keys, list):
+                raise SystemExit(f"[router_filter] client '{name}': 'hide_fields' must be a list")
             path = self.filters_dir / f"{name}_filter.py"
             if not path.exists():
                 path.write_text(CFG_FILTER_TEMPLATE.format(name=name), encoding="utf-8")
             handler = self._import_filter(name, path)
-            self.by_key[key] = Client(name, key, [str(k) for k in log_keys], handler)
+            client = Client(name, key, [str(k) for k in log_keys], handler, [str(k) for k in hide_keys])
+            client.logger = self._build_logger(name, self.logs_dir / f"{name}.log")
+            self.by_key[key] = client
 
     @staticmethod
     def _import_filter(name: str, path: Path) -> Any:
@@ -145,43 +181,60 @@ class RouterFilter:
 
     def authenticate(self, request: Request) -> Client | None:
         ip = request.client.host if request.client else ""
-        if self._is_trusted(ip):
-            return None
+        trusted = self._is_trusted(ip)
         client = self.by_key.get(self._extract_key(request))
-        if client is None:
-            raise AuthError("invalid or missing API key")
-        return client
+        if client is not None:
+            return client  # an explicit known key identifies the client, even from a trusted IP
+        if trusted:
+            return None  # bypass: no key (or unknown key) from a trusted IP
+        raise AuthError("invalid or missing API key")
 
     def apply(self, request: Request, endpoint: str, body: dict) -> dict:
         ip = request.client.host if request.client else "?"
         client = self.authenticate(request)
         if client is None:
-            self._log("(bypass IP)", ip, endpoint, body, body, [])
+            self._log_main(ip, endpoint, body)
             return body
         original = json.loads(json.dumps(body))
         try:
             cleaned = client.handler(endpoint, body)
         except RejectRequest:
-            self._log(client.name, ip, endpoint, original, original, client.log_keys, rejected=True)
+            self._log_client(client, ip, endpoint, original, original, rejected=True)
             raise
         if not isinstance(cleaned, dict):
             raise RuntimeError(f"filter '{client.name}' must return a dict")
-        self._log(client.name, ip, endpoint, original, cleaned, client.log_keys)
+        self._log_client(client, ip, endpoint, original, cleaned)
         return cleaned
 
-    def _log(self, name, ip, endpoint, original, cleaned, log_keys, rejected=False) -> None:
+    def _log_main(self, ip: str, endpoint: str, body: dict) -> None:
+        header = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} | client=(bypass IP) | ip={ip} | {endpoint}"
+                  " | modified=no")
+        self.main_logger.info("\n".join([header] + self._render_lines(body, None, "request")))
+
+    def _log_client(self, client: Client, ip: str, endpoint: str,
+                    original: dict, cleaned: dict, rejected: bool = False) -> None:
         modified = original != cleaned
-        shown = {k: cleaned[k] for k in log_keys if k in cleaned}
-        hidden = [k for k in original if k not in log_keys]
-        lines = [
-            f"{time.strftime('%Y-%m-%d %H:%M:%S')} | client={name} | ip={ip} | {endpoint}"
-            f" | modified={'yes' if modified else 'no'}{' | REJECTED' if rejected else ''}"
-        ]
+        header = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} | client={client.name} | ip={ip} | {endpoint}"
+                  f" | modified={'yes' if modified else 'no'}{' | REJECTED' if rejected else ''}")
+        lines = [header]
         if modified:
-            before = {k: original[k] for k in log_keys if k in original}
-            lines.append(f"  original: {json.dumps(before, ensure_ascii=False)}")
-            lines.append(f"  modified: {json.dumps(shown, ensure_ascii=False)}")
+            lines.extend(self._render_lines(original, client, "original"))
+            lines.extend(self._render_lines(cleaned, client, "modified"))
         else:
-            lines.append(f"  request:  {json.dumps(shown, ensure_ascii=False)}")
+            lines.extend(self._render_lines(cleaned, client, "request"))
+        client.logger.info("\n".join(lines))
+
+    def _render_lines(self, payload: dict, client: Client | None, label: str) -> list[str]:
+        if client is not None and client.log_keys:
+            shown = [k for k in client.log_keys if k in payload]
+        elif client is not None:
+            hide = list(self.hide_fields) + [k for k in client.hide_keys if k not in self.hide_fields]
+            shown = [k for k in payload if k not in hide]
+        else:
+            shown = [k for k in payload if k not in self.hide_fields]
+        hidden = [k for k in payload if k not in shown]
+        lines = [f"  {label}:"]
+        for key in shown:
+            lines.extend(_field_lines(key, payload[key], "    "))
         lines.append(f"  hidden:   {', '.join(hidden) if hidden else '-'}")
-        self.logger.info("\n".join(lines))
+        return lines

@@ -27,7 +27,6 @@ CFG_CALC_PROMPT = "Combien font 2+2 ? Réponds uniquement par le chiffre."
 CFG_MIN_LONG_LENGTH = 800
 CFG_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CFG_ROUTER_CONFIG_PATH = CFG_PROJECT_ROOT / "router.yaml"
-CFG_REQUEST_LOG_PATH = CFG_PROJECT_ROOT / "requests.log"
 
 
 def get(path: str, base_url: str | None = None) -> httpx.Response:
@@ -234,7 +233,15 @@ def untrusted_base_url() -> str | None:
 
 
 def request_log_text() -> str:
-    return CFG_REQUEST_LOG_PATH.read_text(encoding="utf-8") if CFG_REQUEST_LOG_PATH.exists() else ""
+    """Global bypass request log (~/Documents/<project>/requests.log — fixed location); '' when absent."""
+    path = cfg.config_dir / "requests.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def client_log_text(name: str) -> str:
+    """Per-client request log (~/Documents/<project>/requests/<machine_name>.log); '' when absent."""
+    path = cfg.config_dir / "requests" / f"{name}.log"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
 def test_router_trusted_ip_bypasses_without_api_key():
@@ -254,7 +261,9 @@ def test_router_trusted_ip_bypasses_without_api_key():
         assert "bypass" in log
 
 
-def test_router_trusted_ip_ignores_any_api_key():
+def test_router_trusted_ip_with_unknown_key_still_bypasses():
+    # An unknown key never identifies a client: the trusted IP keeps bypassing auth and the filter.
+    # (A known key from a trusted IP now identifies that client — covered by the unit tests.)
     response = post(
         "/v1/chat/completions",
         {"model": "nope/nope", "messages": []},
@@ -302,7 +311,7 @@ def test_router_untrusted_ip_with_valid_key_reaches_engine():
     )
     assert response.status_code == 200
     assert "42" in response.json()["choices"][0]["message"]["content"]
-    log = request_log_text()
+    log = client_log_text(name)
     if log:
         assert f"client={name}" in log
 
@@ -329,7 +338,7 @@ def test_router_filter_rewrites_2_plus_2_prompt():
     assert response.status_code == 200
     content = response.json()["choices"][0]["message"]["content"]
     assert "8" in content
-    log = request_log_text()
+    log = client_log_text("calc")
     if log:
         assert "client=calc" in log
         assert "4+4" in log

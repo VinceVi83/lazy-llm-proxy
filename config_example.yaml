@@ -7,7 +7,8 @@
 #   - whisper_engine.py: models, VAD params, initial prompt, CLI defaults
 #   - openai_audio.py:   sample rate, speech thresholds, upload chunk, formats
 #   - llm_proxy.py:      listen port + engines dict (load_engines())
-#   - router_filter.py:  filters/ and requests.log defaults (router.yaml overrides)
+#   - router_filter.py:  filters/ default (router.yaml can override); request logs are fixed
+#                        in ~/Documents/<project>/ (requests/<machine>.log + requests.log)
 #   - activity.py:       idle/poll timings, suspend delay and log
 #   - rpi-proxy.py:      listen port, AI PC identity (PC_IP/PC_MAC), WOL, checks
 # Environment variables HOST / PORT / WHISPER_MODE / WHISPER_LANG still override

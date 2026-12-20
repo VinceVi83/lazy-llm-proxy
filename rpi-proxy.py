@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 READINESS_PATH = "/v1/models"
 CFG_HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                   "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length"}
+FWD_AUTH_HEADERS = ("authorization", "x-api-key", "api-key", "openai-beta")
 
 class WakeManager:
     """Tracks the AI PC: TCP checks, WOL magic packets every 5s while it sleeps, post-wake readiness."""
@@ -135,9 +136,12 @@ async def lifespan(app):
         base_url=f"http://{cfg.common.llm_gateway.server_ip}:{cfg.common.llm_gateway.server_port}",
         timeout=httpx.Timeout(120.0, connect=5.0),
     )
+    # STT reads are as long as LLM ones: a transcription (cold engine, long
+    # audio) can outlive a short timeout — cutting it here would answer the
+    # device with the misleading 503 "PC AI need to boot".
     app.state.http_stt = httpx.AsyncClient(
         base_url=f"http://{cfg.common.llm_gateway.server_ip}:{cfg.common.llm_gateway.stt_port}",
-        timeout=httpx.Timeout(10.0, connect=5.0),
+        timeout=httpx.Timeout(120.0, connect=5.0),
     )
     try:
         yield
@@ -160,7 +164,9 @@ def proxy_health():
 async def _whisper_models(client: httpx.AsyncClient):
     """Whisper entries from the STT side; empty list when it cannot be reached."""
     try:
-        resp = await client.get("/v1/models")
+        # Short per-request timeout: the merged model list must stay fast even
+        # when the STT side answers slowly (transcriptions get the long one).
+        resp = await client.get("/v1/models", timeout=10.0)
         resp.raise_for_status()
         return resp.json().get("data", [])
     except (httpx.HTTPError, ValueError) as e:
@@ -239,8 +245,7 @@ if AUDIO_MODE != "local":
         query = ws.url.query
         if query:
             backend_url += f"?{query}"
-        headers = [(k, v) for k, v in ws.headers.items()
-                   if k.lower() in ("authorization", "openai-beta")]
+        headers = [(k, v) for k, v in ws.headers.items() if k.lower() in FWD_AUTH_HEADERS]
 
         if AUDIO_MODE == "reject":
             if not await wake.ensure_up():
@@ -288,6 +293,8 @@ async def forward(path: str, request: Request):
         return not_ready_response()
 
     url = "/" + path
+    # Everything but hop-by-hop headers passes through: the device's api_key
+    # (Authorization / x-api-key) reaches the AI PC exactly as sent.
     headers = {k: v for k, v in request.headers.items() if k.lower() not in CFG_HOP_BY_HOP}
     body = await request.body()
     client: httpx.AsyncClient = request.app.state.http_stt if is_audio_path(url) else request.app.state.http
