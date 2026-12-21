@@ -56,6 +56,7 @@ Listen ports come from the shared config (`llm_gateway.port` for the LLM proxy, 
 ├── common/               # git submodule: LLM clients + shared config manager
 │   ├── conf_manager.py   # YAML config loaded into cfg (~/Documents/<project>/)
 │   ├── llm_client.py     # LLMGatewayClient for both gateways + Wake-on-LAN (cfg-driven)
+│   ├── CONVENTIONS.md    # coding conventions, shared across projects using the submodule
 │   ├── testlib/          # shared progress bar + pytest helpers
 │   └── tests/            # test_all.py master runner + client suite
 ├── linux/                # AI PC side: systemd units, install/uninstall scripts, WOL detection + sleep hook
@@ -77,7 +78,7 @@ Listen ports come from the shared config (`llm_gateway.port` for the LLM proxy, 
 | `POST` | `/v1/engines/{engine}/chat/completions` | Sends to a named engine, bare model name. |
 | `POST` | `/v1/engines/{engine}/responses` | Sends to a named engine, bare model name. |
 
-Each engine owns a FIFO queue and a configurable number of workers; a streamed request holds its worker until the stream ends. Errors use the OpenAI format: 400 missing `model`, 401 bad client key, 403 filter rejection, 404 unknown engine/model. Model lists are re-discovered on demand: a call missing an element (empty `/v1/models` list, unrouted model, engine without models) refreshes the engines once and retries once — failures are logged, there is no background retry — so engines that start after the proxy, or restart, show up without a proxy restart.
+Each engine owns a FIFO queue and a configurable number of workers; a streamed request holds its worker until the stream ends. Errors use the OpenAI format: 400 missing `model`, 401 bad client key, 403 filter rejection, 404 unknown engine/model, 503 engine unavailable, 504 engine timeout. Model lists are re-discovered on demand: a call missing an element (empty `/v1/models` list, unrouted model, engine without models) refreshes the engines once and retries once — failures are logged, there is no background retry — so engines that start after the proxy, or restart, show up without a proxy restart.
 
 ### Whisper proxy (:58001)
 
@@ -153,10 +154,10 @@ from common.llm_client import llm
 
 print(llm.call("You are helpful.", "Say hello in one word."))
 print(llm.transcribe("common/sample.wav"))
-print(client.transcribe_and_call("common/sample.wav", "Summarize in one sentence."))
+print(llm.transcribe_and_call("common/sample.wav", "Summarize in one sentence."))
 ```
 
-The module-level `llm` is the singleton client: it is built from `cfg.common.llm_gateway` (`server_ip`, `port`, `stt_port`, `server_mac`, `wakeup_port`, `default_model`) and `LLMGatewayClient()` always returns that same instance. The client TCP-checks both ports, sends a WOL magic packet when the machine is off, waits for it to come back, then calls the gateways. Every method returns `{"content": str}` or `{"error": str}` and has an async variant (`acall`, `atranscribe`, `atranscribe_and_call`, `alist`).
+The module-level `llm` is the singleton client: it is built from `cfg.common.llm_gateway` (`server_ip`, `port`, `stt_port`, `server_mac`, `wakeup_port`, `activity_port`, `default_model`) and `LLMGatewayClient()` always returns that same instance. The client TCP-checks both ports, sends one WOL magic packet per offline episode when the machine is off, waits for it to come back, POSTs `/wol-ack` to the activity API (re-arming the suspend monitor), then calls the gateways. Model names resolve through a cached `/v1/models` index — bare names like `qwen2.5:3b` map to the `engine/model` route when the gateway exposes them — and a 404 refreshes the index once and retries once. `call()` also takes a `mode` (`extract`, `instruct`, `summarize`, `creative`) picking the default model and sampling options from `get_llm_config()`. Every method returns `{"content": str}` or `{"error": str}` and has an async variant (`acall`, `atranscribe`, `atranscribe_and_call`, `alist`). Helpers for LLM answers: `clean_tool_name()` (bare tool token, markdown decorations stripped), `extract_json()` (JSON out of fenced prose) and `pick_model()` (first listed model).
 
 ## Power management (`activity.py`)
 
@@ -169,6 +170,7 @@ The gateways refresh `/tmp/activity.lock` on each request (except `/health`). `/
 | All parts of `tests/` | `python common/tests/test_all.py` | running whisper proxy + LLM proxy + engines; auto-discovers `tests/` under one progress bar; part names filter (`... router selftest`) |
 | Router filter units | `python -m pytest tests/test_router_filter.py` | nothing |
 | Whisper units (fake engine) | `python -m pytest tests/test_openai_audio.py` | nothing |
+| Model re-discovery units | `python -m pytest tests/test_models_refresh.py` | nothing |
 | Client tests (contract + integration) | `python -m pytest common/tests/test_llm_client.py` | contract: nothing; live: running LLM proxy + whisper proxy; target from `cfg.common.llm_gateway`, run from repo root |
 | LLM proxy integration | `python -m pytest tests/test_inference.py` | running proxy + engines; target from `cfg.common.llm_gateway.port` |
 | End-to-end self-test | `python tests/selftest.py` | running whisper proxy, `ffmpeg`, `common/sample.wav` |
@@ -178,7 +180,7 @@ The gateways refresh `/tmp/activity.lock` on each request (except `/health`). `/
 ## Troubleshooting
 
 - **503 (Whisper):** engine not initialized; check startup logs and that `faster-whisper` is installed; the first run may download weights. CUDA failure → set `whisper.mode: CPU` in the config YAML. Multi-GPU box picking the wrong card → set `whisper.gpu_index` to the right **CUDA** device index (0-based; it can differ from the `nvidia-smi` index).
-- **404 on chat:** unknown `engine/model` prefix; model lists refresh only at proxy startup.
+- **404 on chat:** unknown `engine/model` prefix — every call refreshes the model lists once and retries once (an engine started late is picked up without a restart); a 404 after that retry means the model truly does not exist: check the engine's own `/v1/models`.
 - **401:** source IP not in `trusted_ips` and missing/invalid `Bearer` key — check `router.yaml`.
 - **403:** a filter raised `RejectRequest` — inspect `filters/<client>_filter.py` and the `REJECTED` line in the client's request log (`~/Documents/<project>/requests/<client>.log`; unidentified traffic stays in `requests.log`). Filter edits need a proxy restart.
 - **No realtime result:** audio must be little-endian PCM16, mono, 24 kHz; ~0.3 s speech (RMS ≥ 30) then ~0.7 s silence.
