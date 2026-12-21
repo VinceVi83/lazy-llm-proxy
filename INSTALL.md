@@ -43,7 +43,7 @@ On first run the configuration manager creates the runtime YAML under `~/Documen
 | `whisper.mode`, `whisper.language`, `whisper.gpu_index` | `whisper_proxy.py`, `rpi-proxy.py` (`gpu_index` selects the CUDA device in GPU mode) |
 | `llm_gateway.port`, `llm_gateway.stt_port` | listen ports of `llm_proxy.py` (LLM) and `whisper_proxy.py` (STT) |
 | `llm_gateway.server_ip`, `server_port`, `server_mac`, `wakeup_port` | WOL + forwarding targets for `rpi-proxy.py` and `common/llm_client.py`; `server_ip` also selects the Wake-on-LAN NIC in `linux/install.sh` |
-| `llm_gateway.activity_port` | port of the activity API (`activity.py --serve`, default 58002): target of `Utils.shutdown_pc()` (`/wol-ack` → suspend on inactivity) and of the `rpi-proxy.py` post-wake ack |
+| `llm_gateway.activity_port` | port of the activity API (`activity.py --serve`, installed as `activity.service`, default 58002): target of `Utils.shutdown_pc()` (`/wol-ack` → suspend on inactivity) and of the `rpi-proxy.py` post-wake ack |
 | `llm_gateway.mode` | deployment role of this machine: `pc` (AI PC side) or `rpi` (Pi side) — single source of truth for mode detection, stamped by the respective install script (`linux/install.sh` / `linux/rpi/install.sh`) and read by `rpi-proxy.py` and the test suite (absent = unset, treated as normal/pc mode). Not in the templates on purpose — conf_manager would merge it into every machine's config. |
 
 The gateways read everything from the YAML (ports, whisper mode/language/gpu index); no service reads environment variables.
@@ -65,6 +65,7 @@ python llm_proxy.py      # LLM proxy (port: llm_gateway.port)
 | `wol-detect.service` | oneshot at startup: launches the `activity.py` monitor when `/tmp/wol` exists |
 | `llm-proxy.service` | runs the LLM proxy (:58000) with `Restart=always` |
 | `whisper-proxy.service` | runs the Whisper proxy (:58001) with `Restart=always` |
+| `activity.service` | runs the activity API (:58002, `/wol-ack` + inactivity monitor control) with `Restart=always` |
 
 ```bash
 sudo install -d -m 0755 /opt/lazy-llm-proxy
@@ -80,6 +81,7 @@ sudo linux/install.sh    # fill placeholders, install units, enable + start
 ```bash
 curl http://127.0.0.1:58001/health        # {"status":"ok"}
 curl http://127.0.0.1:58000/v1/engines    # active engines
+curl -X POST http://127.0.0.1:58002/wol-ack  # {"status":"ok"} — re-arms the inactivity monitor (disarm: POST /monitor-inactivity/stop)
 python common/tests/test_all.py           # full suite (both services running)
 sudo ethtool eth0 | grep -i 'Wake-on'     # expect: Wake-on: g
 ```

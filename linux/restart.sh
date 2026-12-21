@@ -4,7 +4,7 @@
 #   --reload : run 'systemctl daemon-reload' first (after editing .service files)
 set -euo pipefail
 
-UNITS=(llm-proxy whisper-proxy wol-detect wol rpi-proxy)
+UNITS=(llm-proxy whisper-proxy activity wol-detect wol rpi-proxy)
 
 if [[ "${1:-}" == "--reload" ]]; then
     systemctl daemon-reload
